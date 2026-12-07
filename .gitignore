@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ruff_cache/
+.vscode/
+.idea/
+CLAUDE.md
+*.pdf
+*.log
+scorer_results/
