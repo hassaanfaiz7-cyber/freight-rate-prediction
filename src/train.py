@@ -81,18 +81,25 @@ def train_lgbm(
     y_train: pd.Series,
     X_es: pd.DataFrame,
     y_es: pd.Series,
+    params: dict | None = None,
+    verbose: bool = True,
 ) -> lgb.Booster:
-    """Fit LightGBM with early stopping monitored on the Aug hold-out."""
+    """Fit LightGBM with early stopping monitored on the Aug hold-out.
+
+    params overrides LGBM_PARAMS (use for quantile models).
+    verbose=False silences the per-100-round log (useful in simulations).
+    """
+    p = params if params is not None else LGBM_PARAMS
     ds_train = lgb.Dataset(X_train, label=y_train)
     ds_es = lgb.Dataset(X_es, label=y_es, reference=ds_train)
     return lgb.train(
-        LGBM_PARAMS,
+        p,
         ds_train,
         num_boost_round=MAX_ROUNDS,
         valid_sets=[ds_es],
         callbacks=[
             lgb.early_stopping(EARLY_STOP_PATIENCE, verbose=False),
-            lgb.log_evaluation(100),
+            lgb.log_evaluation(100 if verbose else 0),
         ],
     )
 

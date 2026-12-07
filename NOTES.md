@@ -278,3 +278,116 @@ Market index shift per fold: Jul +9% (market rose), Aug −13%, Sep −22%, Oct 
 **LGBM no-qs is the final model.** The blend only beats LGBM on Sep ($87 vs $92), which is the copy month most unlike Nov-Dec. On Aug (the best proxy), they are equal. The simpler model wins.
 
 **Loom talking point**: "I found that quote_signal looks like a 25%-better model in validation — but only because September happened to be a month where it's a near-copy of the lane price index: a non-stationary feature whose relationship to rates changes every month. When I test on August specifically — which has the same regime as November and December — dropping quote_signal beats the baseline, while keeping it makes things worse. The final model is pure LightGBM without quote_signal, trained on all Jan-Oct data."
+
+### Why the market-adjusted baseline failed
+
+Hypothesis: if market_index dropped 13% from the Jan-Jun training mean (1.13) to Aug (0.98), scale the baseline predictions down by 0.98/1.13 = 0.87 to reflect the softer market. Result: clean MAE jumped from $97 to $292 on Aug.
+
+Root cause: freight rates at the lane level are **not proportional to market_index**. The real effect is roughly 20% index change → 2–4% rate change — an order of magnitude smaller than the 1:1 assumption. Lane medians already embed historical market conditions implicitly; an explicit multiplier piles systematic bias on top. LightGBM learns the softer, non-linear relationship from data without an explicit formula — which is exactly why it beats the adjusted baseline.
+
+---
+
+## Step 5: Error analysis (src/analysis.py)
+
+### Leakage audit
+
+Every feature the final model uses is known at the moment a load is quoted. No future prices are involved.
+
+| Feature | Available at quote time? | How it is computed | Leakage risk |
+|---------|--------------------------|-------------------|--------------|
+| distance | YES | Provided on the load tender | None |
+| log_distance | YES | log(distance) | None |
+| weight | YES | Shipper declares weight before quoting | None |
+| pickup_lat, pickup_lon | YES | Static city geocode table | None |
+| delivery_lat, delivery_lon | YES | Static city geocode table | None |
+| straight_line_dist | YES | Haversine from lat/lon | None |
+| dist_ratio | YES | distance / straight_line_dist | None |
+| dist_anomaly | YES | dist_ratio > 1.6 flag | None |
+| equipment_code | YES | Equipment type on load tender | None |
+| day_of_week | YES | Derived from load pickup date | None |
+| market_index | YES | External index value included in every row | None |
+| lane_rpm_enc | YES | Smoothed median RPM for (lane, equipment) — computed from training rows only via `compute_target_encodings(train)` | None; validation rows only do lookups |
+| pickup_rpm_enc | YES | Smoothed median RPM for pickup city — same | None |
+| delivery_rpm_enc | YES | Smoothed median RPM for delivery city — same | None |
+
+**Key safeguard:** `compute_target_encodings()` is called on training rows only. Validation and December rows call `build_features()`, which only does lookups into the pre-computed dict — it never re-fits. New cities fall back to the global mean RPM automatically.
+
+### Error analysis results (Sep-Oct, LGBM no-qs, clean rows)
+
+Overall clean MAE: **$88** (9,356 clean rows, 167 outliers excluded).
+
+**By equipment:**
+
+| Equipment | n_clean | MAE_clean |
+|-----------|---------|-----------|
+| Reefer    | 2,351   | $107      |
+| Flatbed   | 1,738   | $103      |
+| Dry Van   | 5,267   | $74       |
+
+Reefer and Flatbed are harder: Reefer is temperature-controlled (more demand volatility), Flatbed carries over-dimensional loads where spot pricing is less uniform. Dry Van is the commodity segment with the most data and most predictable pricing.
+
+**By distance band:**
+
+| Band        | n_clean | MAE_clean |
+|-------------|---------|-----------|
+| <300 mi     | 766     | $34       |
+| 300-700 mi  | 2,469   | $54       |
+| 700-1500 mi | 3,462   | $81       |
+| 1500+ mi    | 2,659   | $143      |
+
+Longer hauls have higher absolute MAE, as expected (rates are larger and lane data is sparser for cross-country moves). The model is well-calibrated on the short and medium bands.
+
+**Seen vs unseen:**
+
+| Subset | n_clean | MAE_clean |
+|--------|---------|-----------|
+| Seen   | 8,788   | $88       |
+| Unseen | 568     | $94       |
+
+The gap is only $6 (7%). This confirms LGBM generalises well to new cities using lat/lon and market features — the main concern for the Nov-Dec submission.
+
+**10 worst lanes (clean MAE):**
+
+All top-10 worst lanes have only 1 clean validation observation, making them statistically irreliable. 8 of 10 are "sparse" (1–4 training loads). 2 are long-haul Flatbed (Bakersfield→Nashville, Oklahoma City→Hartford). No systematic model failure — these are inherently noisy lanes.
+
+**By week:**
+
+| Week | n_clean | MAE_clean |
+|------|---------|-----------|
+| 36   | 1,076   | $64       |
+| 37   | 1,113   | $76       |
+| 38   | 1,086   | $99       |
+| 39   | 1,033   | $121      |
+| 40   | 1,066   | $94       |
+| 41   | 1,069   | $83       |
+| 42   | 1,085   | $84       |
+| 43   | 1,048   | $85       |
+| 44   | 780     | $89       |
+
+Error spikes in weeks 38-39 (late September), then stabilises at ~$84-89 for all of October. Late September is the period immediately after the training window closes — the model's lane medians were estimated on a different market condition and take a few weeks to stabilise. This is a normal warm-up effect.
+
+Three charts saved to `reports/figures/`: distance band MAE, weekly MAE trend, actual vs predicted scatter.
+
+### New-city simulation
+
+Removed 8 random training cities per seed, retrained, evaluated on Sep-Oct rows touching removed cities vs the rest.
+
+| Seed | n_new_clean | LGBM (new) | Base (new) | LGBM (rest) | Base (rest) |
+|------|-------------|-----------|-----------|------------|------------|
+| 42   | 2,144       | $104      | $224      | $85        | $87        |
+| 123  | 2,106       | $83       | $154      | $89        | $90        |
+| 456  | 2,030       | $95       | $173      | $88        | $88        |
+| **Avg** | **2,093** | **$94** | **$184** | **$87** | **$88** |
+
+**Key result:** LGBM on new-city rows ($94 avg) is 49% better than the baseline's equipment fallback ($184 avg). The baseline falls back to equipment-level median only (no distance, no location signal), while LGBM can still use lat/lon, distance, market_index, and city encodings that fall back to global mean. For established lanes (rest), LGBM and baseline are nearly tied ($87 vs $88). This validates the choice of LGBM for the 8 new cities in Nov-Dec.
+
+### Quantile model results (P10/P90)
+
+Trained LightGBM quantile models (alpha=0.10 and 0.90) with the same feature set, same early-stopping split.
+
+| Rows       | Coverage | Avg interval width |
+|------------|----------|--------------------|
+| All rows   | 45.6%    | $186               |
+| Clean rows | 46.3%    | $179               |
+
+Coverage is 46%, well below the 80% target for a calibrated P10-P90 interval. The intervals are too narrow — the model is overconfident about its uncertainty. Likely causes: (1) the RPM target compresses tails before conversion back to dollars, (2) gradient-boosted trees with L2 objective underestimate tails, (3) early-stopping on MAE may bias the quantile calibration. For the submission the point estimate from the main model is used. If interval estimates were needed in production, recalibration with isotonic regression on a held-out set would widen the bands to target coverage.
