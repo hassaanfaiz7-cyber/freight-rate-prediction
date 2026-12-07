@@ -214,7 +214,9 @@ The pattern: odd months tend to be "copy" (qs ≈ lane price signal), even month
 
 ### Why the Step 4 "linear correlation was misleading" explanation was wrong
 
-Step 4 said: "the low linear correlation (0.05-0.08) is misleading; the tree finds complex non-linear interactions." This was backwards. The near-zero marginal correlation across all months is correct; it arises because the strong positives (copy months) and strong negatives (inverted months) cancel. The tree wasn't finding deep non-linear structure — it was learning a simple per-month rule ("high qs → high rate in Sep, high qs → low rate in Oct") that works in-sample but breaks for Nov-Dec, which are unrelated. The $51 MAE in Sep was essentially target leakage via the monthly correlation pattern.
+Step 4 said: "the low linear correlation (0.05-0.08) is misleading; the tree finds complex non-linear interactions." This was backwards. The near-zero marginal correlation across all months is correct; it arises because the strong positives (copy months) and strong negatives (inverted months) cancel. The tree wasn't finding deep non-linear structure — it was learning a simple per-month rule ("high qs → high rate in Sep, high qs → low rate in Oct") that works in-sample but breaks for Nov-Dec, which are unrelated.
+
+quote_signal is a **non-stationary / regime-dependent feature**: it is present in the Nov-Dec file, but its relationship to price changes by month (+0.75 in copy months, −0.75 in inverted months, ≈0 in Aug/Nov/Dec). This is distinct from target leakage: the signal is real and observable at quote time, but its month-varying relationship means the model's learned rules are not portable to Nov-Dec. The Sep $51 MAE looked like success but was actually the model exploiting a June-Sep copy-month pattern that does not hold in November.
 
 ### Per-month MAE table (smoking gun)
 
@@ -230,27 +232,49 @@ Step 4 said: "the low linear correlation (0.05-0.08) is misleading; the tree fin
 
 The Jan-Aug / Sep-Oct split remains the main split. Aug is additionally used as a **regime-check fold**: train Jan-Jun, early-stop Jul, evaluate Aug. Since Aug matches the Nov-Dec quote_signal regime (correlation ≈ 0), Aug performance is the best available proxy for submission quality.
 
-### Seen vs unseen lanes, Sep-Oct (LGBM no qs vs baseline)
+### Rolling-fold evaluation (src/analysis.py)
 
-| Model | Subset | n | MAE (all) | MAE (clean) |
-|---|---|---|---|---|
-| Baseline | seen | 8,946 | $150 | $82 |
-| Baseline | unseen | 577 | $225 | $184 |
-| LGBM no qs | seen | 8,946 | $152 | $88 |
-| LGBM no qs | unseen | 577 | $137 | $94 |
+Four folds with rolling training windows: each fold trains on all earlier months, early-stops on the previous month, evaluates on the target month.
 
-LightGBM no qs loses on seen lanes ($88 vs $82 clean, −$6) but wins massively on unseen ($94 vs $184, +$90). This is the expected behavior: the lane median is hard to beat for well-established lanes, but LightGBM's geographic and market features generalize far better to new lanes.
+| Fold | Gradient train | ES | Eval | Aug-regime? |
+|------|---------------|-----|------|-------------|
+| Jul | Jan-May | Jun | Jul | No |
+| Aug | Jan-Jun | Jul | Aug | **Yes** |
+| Sep | Jan-Jul | Aug | Sep | No (copy) |
+| Oct | Jan-Aug | Sep | Oct | No (inverted) |
 
-### Blend model (baseline for seen lanes ≥5 loads, LightGBM no qs otherwise)
+**MAE (clean rows) per fold:**
 
-47.3% of Sep-Oct rows go to baseline (≥5 training loads); 52.7% go to LightGBM.
+| Model | Jul | Aug | Sep | Oct | Average |
+|-------|-----|-----|-----|-----|---------|
+| Baseline | $115 | $97 | $93 | $87 | $98 |
+| LGBM no-qs | **$56** | **$70** | $92 | **$68** | **$72** |
+| Blend | $70 | **$70** | **$87** | $72 | $75 |
+| Mkt-adj baseline | $230 | $292 | $521 | $358 | $350 |
+| Mkt-adj blend | $97 | $142 | $261 | $202 | $175 |
 
-| Model | MAE (all) | RMSE (all) | MAPE | MAE (clean) |
-|---|---|---|---|---|
-| Baseline | $154 | $695 | 6.8% | $89 |
-| LGBM no qs | $151 | $678 | 6.8% | $88 |
-| **Blend** | **$144** | **$676** | **6.5%** | **$80** |
+**Key results:**
+- Aug (Nov-Dec proxy): LGBM no-qs = Blend = **$70** (tied), both beat baseline $97 (−28%)
+- Average across all 4 folds: LGBM **$72** vs Blend **$75** → LGBM wins
 
-**Blend is the final model.** The blend combines the best of both: lane medians for established lanes, LightGBM generalization for sparse/new lanes. MAE clean $80 improves on baseline $89 (−10%) and LGBM $88 (−9%).
+### Market-adjusted baseline: does not work
 
-**Loom talking point**: "I found that quote_signal looks like a 25%-better model in validation — but only because September happened to be a month where quote_signal is a near-copy of the lane price. August and November-December are months where it's pure noise. When I test specifically on August as a proxy for the submission, dropping quote_signal beats the baseline while keeping it makes things worse. The final model is a blend: for established lanes with 5+ historical loads I use the lane median directly, for sparse or new lanes I use LightGBM."
+Hypothesis: lane RPM was estimated when market_index ≈ 1.13 (Jan-Jun mean); Aug market_index ≈ 0.98; multiply baseline by 0.98/1.13 = 0.867 to adjust.
+
+Result: MAE_clean jumps from $97 to $292 on Aug. The adjustment is catastrophically bad.
+
+Why: freight rates at the lane level are not proportional to market_index. The index is a macro signal; actual lane prices vary by distance, commodity, carrier availability. A 13% market index drop does not translate to 13% lower rates. The baseline's lane medians already incorporate historical market conditions implicitly; applying an explicit multiplier adds systematic bias without benefit.
+
+Market index shift per fold: Jul +9% (market rose), Aug −13%, Sep −22%, Oct −15%. The adjustments would go in different directions and magnitudes that do not match actual rate movements.
+
+### Final model decision: LGBM no-qs
+
+| Criterion | LGBM no-qs | Blend | Decision |
+|-----------|-----------|-------|---------|
+| Aug (Nov-Dec proxy) | $70 | $70 | Tied |
+| 4-fold average | **$72** | $75 | LGBM wins |
+| Complexity | Simpler | +blend routing | LGBM wins |
+
+**LGBM no-qs is the final model.** The blend only beats LGBM on Sep ($87 vs $92), which is the copy month most unlike Nov-Dec. On Aug (the best proxy), they are equal. The simpler model wins.
+
+**Loom talking point**: "I found that quote_signal looks like a 25%-better model in validation — but only because September happened to be a month where it's a near-copy of the lane price index: a non-stationary feature whose relationship to rates changes every month. When I test on August specifically — which has the same regime as November and December — dropping quote_signal beats the baseline, while keeping it makes things worse. The final model is pure LightGBM without quote_signal, trained on all Jan-Oct data."
