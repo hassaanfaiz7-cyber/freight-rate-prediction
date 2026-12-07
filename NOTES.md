@@ -1,0 +1,256 @@
+# NOTES: decision log
+
+Each entry: what I found or decided, and why.
+
+## Step 1: Exploration (src/explore.py)
+
+### What the assessment asks (one-page PDF + README + score.py)
+- Target column in `train_test.csv` is **`posted_rate`** (total $ per load). The output column is `predicted_rate`.
+- The split and validation method are **my choice**. The report must explain them and include `candidate_december.png`.
+- **The scoring metric is not disclosed.** score.py only checks file formats and draws the December chart. It says "Final validation metrics are calculated by Spotter after submission". So I will report MAE (main metric, in dollars), RMSE and MAPE, so the model holds up whatever metric they use.
+- The Loom must cover: EDA findings, data-quality issues and fixes, model choice, split/validation, and a code walkthrough. **Camera on.**
+- Format rules: `load_id,predicted_rate` in that order, 12,000 rows, IDs TE-000001..TE-012000, all values > 0. The December file keeps all 7 columns, 31 days, fixed lane, and all values > 0.
+
+### Data facts
+- Train: 48,000 rows, **2025-01-01 to 2025-10-31**. Validation: 12,000 rows, **2025-11-01 to 2025-12-31**. Validation comes strictly **after** train in time, so this is a forecasting problem and a random split would be misleading.
+- About 4,800 rows per month, spread evenly. Template IDs match validation IDs in the same order.
+- Features: pickup/delivery city plus lat/lon (one fixed coordinate per city), distance, equipment (Dry Van / Reefer / Flatbed), weight, date, market_index, quote_signal.
+- `posted_rate` correlates 0.91 with distance, so rate per mile (RPM, median about $2.15) is the natural thing to model. By equipment: Reefer > Flatbed > Dry Van.
+
+### Data-quality issues found
+1. **Missing values**: weight 300 train / 165 val; market_index 374 train / 249 val.
+2. **Negative weights**: 292 train / 145 val, values from -47,500 upward. Their RPM matches normal rows, so these look like sign errors. Plan: take abs().
+3. **Weight capped** at 47,500 (1,204 rows) and a floor cluster at 5,000. Leave as is: trees handle caps fine.
+4. **Target outliers**: about 300 rows at 2 to 5.7x their lane+equipment median, and about 330 rows at 0.17 to 0.5x. That's about 1.3% of rows, clearly data errors (for example, $14/mile on a 315-mile lane). Plan: exclude them from **training** only, and keep them in **validation scoring** so the reported error stays honest.
+5. **Distance anomalies**: 111 train rows where road distance is more than 1.6x the straight-line distance (e.g. New Orleans→Shreveport listed as 70 mi, ratio 9.6). Most are short lanes where a ratio near 1.7 is plausible. A few look wrong, for example a floor value of 70.0 mi. Plan: flag them, don't drop.
+6. **Cold start**: 8 cities appear only in validation (Charlotte, Chicago, Jackson, Norfolk, San Diego, Laredo, Allentown, Knoxville). 1,447 validation rows (12%) touch a new city, so a lane-average lookup can't price them. The model needs city-independent features: distance, lat/lon, equipment, market.
+
+### Market / time
+- market_index moves with the market (0.93 in Jan, peak 1.30 in May, 0.89 in Sep). The daily mean market_index correlates 0.64 with daily RPM. Within a lane, market_index correlates 0.42 with relative RPM, so it's the strongest time signal.
+- **Distribution shift**: validation market_index averages 0.92 to 0.94 (range 0.72 to 1.10), at the soft end of what train saw.
+- quote_signal shows almost no correlation with RPM (0.05 to 0.08). It may be noise. I'll test it in the model, not assume.
+- Day-of-week effect is small (±1.5%).
+
+### December chart caveat (important)
+`december_chart_inputs.csv` has **no** lat/lon, market_index or quote_signal columns. The model must still predict it. Options: look up lat/lon from the city table, and use the **daily mean market_index from validation.csv** for each December date (it covers every December day). Decide in step 4.
+
+---
+
+## Step 2: Data pipeline (src/config.py + src/data.py)
+
+### File layout
+- CSVs live in the project root (not `data/`), with hyphens: `train-test.csv`, `validation.csv`, `december-chart-inputs.csv`. `src/config.py` has the correct paths; `src/explore.py` from Step 1 uses hardcoded `data/train_test.csv` (wrong) but is not modified.
+
+### Cleaning decisions
+
+**Negative weights → abs()**: 292 train rows have negative weights. RPM on those rows matches normal rows, so these are sign-flip entry errors, not impossible loads. `abs()` preserves the row without distorting any distribution.
+
+**Missing imputation**: weight filled with global median (~27k lb); market_index filled with per-month median then global fallback. Per-month is used so the seasonal shape (Jan low, May peak) is not averaged away. Missing rate is <1% so the choice has minimal effect on results.
+
+**Distance anomaly → flag, don't drop**: 111 rows where road distance / straight-line distance > 1.6×. Flagged with `dist_anomaly` bool. Dropping would remove real lanes; the flag lets a gradient-boosting model learn a correction.
+
+**Target outliers → drop from training only**: rows where `posted_rate / lane+equipment median` is outside [0.5, 2.0] are dropped from Jan-Aug training. 486 rows removed (1.3%). These are almost certainly data-entry errors. They are **kept** in Sep-Oct validation so MAE/RMSE/MAPE reflect real-world noise.
+
+**Split before dropping outliers**: `apply_base_cleaning()` runs on the full raw dataset first (imputation uses all available rows, which is acceptable since missing rate is tiny). The Jan-Aug / Sep-Oct split happens next, then `drop_target_outliers()` is called on the Jan-Aug slice only. This ensures lane medians for outlier detection are computed from Jan-Aug data only.
+
+---
+
+## Step 3: Baseline (src/baseline.py)
+
+### Design
+Predict `rate = median_RPM(lane, equipment) × distance`. Rate-per-mile removes the distance effect so medians are comparable across different-length lanes—like quoting per gallon instead of total fuel cost. For lanes not seen in Jan-Aug training, fall back to the equipment-level median RPM.
+
+### Why this baseline
+It exploits the strongest signal in the data (ρ=0.91, distance→rate) with no ML. Any model that cannot clearly beat this is not adding value.
+
+### Results on Sep-Oct hold-out
+
+Outlier rows in validation: 167 total (1.8%). 158 on seen lanes, 9 on unseen lanes (expected—94% of rows are on seen lanes). These rows have an actual rate more than 2× or less than 0.5× the training baseline prediction, so the baseline cannot predict them well by construction.
+
+**Headline (outliers included — honest, production-realistic):**
+
+| Subset | n | MAE | RMSE | MAPE |
+|---|---|---|---|---|
+| Overall | 9,523 | $154 | $695 | 6.8% |
+| Seen lanes | 8,946 | $150 | $704 | 6.5% |
+| Unseen lanes (fallback) | 577 | $225 | $547 | 10.4% |
+
+**Clean (outlier rows excluded — shows baseline quality on normal loads):**
+
+| Subset | n | MAE | RMSE | MAPE |
+|---|---|---|---|---|
+| Overall | 9,356 | $89 | $138 | 3.7% |
+| Seen lanes | 8,788 | $82 | $125 | 3.5% |
+| Unseen lanes (fallback) | 568 | $184 | $273 | 8.3% |
+
+**Why RMSE seen > RMSE unseen in the headline table (corrected):**
+This is entirely driven by the 158 outlier rows on seen lanes. Those rows have actuals that are 2×+ or 0.5×– the training median; the baseline predicts them normally and the errors are enormous. 9 unseen-lane outlier rows don't have enough weight to do the same. Once outliers are removed, seen RMSE ($125) is *below* unseen RMSE ($273)—the expected order. The original note claiming "lane medians noisy for sparse lanes" was wrong.
+
+Unseen-lane rows = 6.1% of the Sep-Oct split (comparable to the 12% new-city rate expected in Nov-Dec validation).
+
+**Loom talking point**: "The baseline predicts normal loads to within 3.5% on average—that's already pretty good. The headline MAPE of 6.8% is driven by 1.8% outlier rows in validation that the baseline can't handle. LightGBM adds market timing, generalises to new cities, and should reduce both the normal-load error and sensitivity to outliers."
+
+---
+
+## Step 4: LightGBM + features (src/features.py + src/train.py)
+
+### Python environment
+Run from project root: `python -m src.train`
+
+### Feature decisions
+
+| Feature | Known at quote time? | Notes |
+|---|---|---|
+| distance | YES | Fixed input |
+| log_distance | YES | Compresses the right skew of the distance distribution |
+| weight | YES | Shipper declares weight before quote |
+| pickup/delivery lat/lon | YES | City is known at quote time |
+| straight_line_dist | YES | Derived from lat/lon |
+| dist_ratio (road/straight) | YES | Flags geographic routing complexity |
+| dist_anomaly | YES | Derived from known inputs |
+| equipment_code | YES | Shipper specifies equipment |
+| day_of_week | YES | Quote date is known |
+| market_index | YES | Real-time market signal in every row |
+| quote_signal | YES | Market signal in every row |
+| lane_rpm_enc | YES | Smoothed historical RPM from past training loads only |
+| pickup_rpm_enc | YES | Same |
+| delivery_rpm_enc | YES | Same |
+
+**Excluded: month and day_of_year.** Nov-Dec never appear in training, so trees cannot interpolate seasonal effects for those values. market_index is the time signal — it was observed across all training months and the model learns: high market_index → higher rate. This avoids extrapolation into unseen calendar positions.
+
+**Target encoding smoothing:** `smoothed = (k × group_mean + 10 × fallback) / (k + 10)`. Alpha=10 means a lane needs ~10 observations before its own mean is trusted more than the fallback (equipment mean for lanes, global mean for cities). This prevents 1-2 observation lanes from biasing predictions.
+
+**Lane encoding uses equipment mean as fallback; city encodings use global mean.** Equipment type is a primary rate driver so it's the right reference for lane-level imputation. City effects are orthogonal to equipment, so global mean is the right reference there.
+
+**Imputation note:** target encodings are computed from Jan-Aug training data only. Aug rows are used both in encodings and in early-stopping monitoring — a small approximation that rolling-fold CV (step 5) will eliminate.
+
+### Early stopping split
+Jan-Jul (33,297 rows) → LightGBM gradient updates. Aug (4,694 rows) → early stopping monitor. Sep-Oct → evaluation only. This keeps Sep-Oct entirely out of model selection.
+
+### Target comparison
+
+Trained two variants: (a) predict RPM then × distance, (b) predict log(rate) then exp.
+
+RPM target directly models the linear rate structure (rate ∝ distance × RPM). Log target is equivalent to modeling multiplicative errors, which is less appropriate here because RPM variability is roughly constant across distance levels.
+
+### quote_signal finding
+Step 1 showed quote_signal has near-zero linear correlation with RPM (0.05–0.08). Despite this, it is the second most important feature (11.8% gain) and removing it costs $35 MAE. The model is using it in non-linear interactions — likely as a fine-grained market timing signal within lanes that market_index alone doesn't capture. KEEP.
+
+Without quote_signal, the log_rate model ($172) is worse than the baseline ($154). This confirms: without market timing signals, LightGBM cannot improve on the lane-median baseline in a soft market shift period (Sep-Oct market_index ~0.90 vs Jan-Aug average ~1.05).
+
+### Results on Sep-Oct hold-out
+
+**Comparison table (best model per row):**
+
+| Model | MAE (all) | RMSE (all) | MAPE (all) | MAE (clean) |
+|---|---|---|---|---|
+| Baseline (lane median RPM) | $154 | $695 | 6.8% | $89 |
+| **LightGBM rpm + qs** | **$116** | **$680** | **5.2%** | **$51** |
+| LightGBM rpm (no qs) | $151 | $678 | 6.8% | $88 |
+| LightGBM log_rate + qs | $142 | $650 | 6.0% | $83 |
+| LightGBM log_rate (no qs) | $172 | $663 | 7.1% | $112 |
+
+**Best model (rpm + quote_signal) — full breakdown:**
+
+Headline (all rows):
+| Subset | n | MAE | RMSE | MAPE |
+|---|---|---|---|---|
+| Overall | 9,523 | $116 | $680 | 5.2% |
+| Seen lanes | 8,946 | $116 | $690 | 5.1% |
+| Unseen lanes | 577 | $119 | $501 | 5.5% |
+
+Clean (outlier rows excluded):
+| Subset | n | MAE | RMSE | MAPE |
+|---|---|---|---|---|
+| Overall | 9,356 | $51 | $83 | 2.2% |
+| Seen lanes | 8,788 | $50 | $79 | 2.2% |
+| Unseen lanes | 568 | $75 | $133 | 3.1% |
+
+Unseen-lane gap narrows: MAE $75 vs $50 (clean), vs baseline gap $184 vs $82. LightGBM generalises to unseen lanes far better than the median fallback.
+
+### Top 10 feature importances (gain)
+
+| Rank | Feature | Gain | % |
+|---|---|---|---|
+| 1 | lane_rpm_enc | 17,651 | 55.2% |
+| 2 | quote_signal | 3,762 | 11.8% |
+| 3 | straight_line_dist | 3,619 | 11.3% |
+| 4 | distance | 3,617 | 11.3% |
+| 5 | log_distance | 666 | 2.1% |
+| 6 | dist_ratio | 635 | 2.0% |
+| 7 | market_index | 476 | 1.5% |
+| 8 | equipment_code | 465 | 1.5% |
+| 9 | delivery_lon | 300 | 0.9% |
+| 10 | weight | 238 | 0.7% |
+
+lane_rpm_enc dominates (55%) — the model is essentially refining the lane-level price signal. Distance features (distance + straight_line_dist + log_distance + dist_ratio) together are ~27%. quote_signal and market_index together are ~13%.
+
+**Step 4 finding was wrong — see Step 5 correction below.**
+
+---
+
+## Step 5: The quote_signal trap (src/analysis.py)
+
+### The regime pattern (verified)
+
+corr(quote_signal, lane+equip median RPM from training), per month:
+
+| Month | Corr | Regime |
+|---|---|---|
+| Jan | +0.714 | copy |
+| Feb | +0.758 | copy |
+| Mar | +0.771 | copy |
+| Apr | −0.711 | inverted |
+| May | −0.644 | inverted |
+| Jun | +0.870 | copy |
+| Jul | −0.831 | inverted |
+| **Aug** | **−0.028** | **unrelated** |
+| Sep | +0.606 | copy |
+| Oct | −0.631 | inverted |
+| **Nov** | **+0.001** | **unrelated** |
+| **Dec** | **+0.003** | **unrelated** |
+
+The pattern: odd months tend to be "copy" (qs ≈ lane price signal), even months tend to be "inverted". **August, November, and December are all "unrelated"** — quote_signal is pure noise. The Sep-Oct validation window contained Sep (copy) which inflated the LGBM+qs numbers.
+
+### Why the Step 4 "linear correlation was misleading" explanation was wrong
+
+Step 4 said: "the low linear correlation (0.05-0.08) is misleading; the tree finds complex non-linear interactions." This was backwards. The near-zero marginal correlation across all months is correct; it arises because the strong positives (copy months) and strong negatives (inverted months) cancel. The tree wasn't finding deep non-linear structure — it was learning a simple per-month rule ("high qs → high rate in Sep, high qs → low rate in Oct") that works in-sample but breaks for Nov-Dec, which are unrelated. The $51 MAE in Sep was essentially target leakage via the monthly correlation pattern.
+
+### Per-month MAE table (smoking gun)
+
+| Model | Aug (regime) all | Aug clean | Sep (copy) all | Sep clean | Oct (inverted) all | Oct clean |
+|---|---|---|---|---|---|---|
+| Baseline | $184 | $97 | $152 | $90 | $156 | $88 |
+| **LGBM + qs** | **$187** | **$113** | **$102** | **$40** | **$130** | **$63** |
+| **LGBM no qs** | **$145** | **$69** | **$153** | **$93** | **$149** | **$83** |
+
+**Decision: DROP quote_signal.** In Aug (the Nov-Dec proxy), LGBM+qs is *worse* than baseline, while LGBM no qs *beats* baseline ($69 clean vs $97). The Sep "win" of $40 for qs is not repeatable in Nov-Dec.
+
+### Validation design: Aug as a regime-check fold
+
+The Jan-Aug / Sep-Oct split remains the main split. Aug is additionally used as a **regime-check fold**: train Jan-Jun, early-stop Jul, evaluate Aug. Since Aug matches the Nov-Dec quote_signal regime (correlation ≈ 0), Aug performance is the best available proxy for submission quality.
+
+### Seen vs unseen lanes, Sep-Oct (LGBM no qs vs baseline)
+
+| Model | Subset | n | MAE (all) | MAE (clean) |
+|---|---|---|---|---|
+| Baseline | seen | 8,946 | $150 | $82 |
+| Baseline | unseen | 577 | $225 | $184 |
+| LGBM no qs | seen | 8,946 | $152 | $88 |
+| LGBM no qs | unseen | 577 | $137 | $94 |
+
+LightGBM no qs loses on seen lanes ($88 vs $82 clean, −$6) but wins massively on unseen ($94 vs $184, +$90). This is the expected behavior: the lane median is hard to beat for well-established lanes, but LightGBM's geographic and market features generalize far better to new lanes.
+
+### Blend model (baseline for seen lanes ≥5 loads, LightGBM no qs otherwise)
+
+47.3% of Sep-Oct rows go to baseline (≥5 training loads); 52.7% go to LightGBM.
+
+| Model | MAE (all) | RMSE (all) | MAPE | MAE (clean) |
+|---|---|---|---|---|
+| Baseline | $154 | $695 | 6.8% | $89 |
+| LGBM no qs | $151 | $678 | 6.8% | $88 |
+| **Blend** | **$144** | **$676** | **6.5%** | **$80** |
+
+**Blend is the final model.** The blend combines the best of both: lane medians for established lanes, LightGBM generalization for sparse/new lanes. MAE clean $80 improves on baseline $89 (−10%) and LGBM $88 (−9%).
+
+**Loom talking point**: "I found that quote_signal looks like a 25%-better model in validation — but only because September happened to be a month where quote_signal is a near-copy of the lane price. August and November-December are months where it's pure noise. When I test specifically on August as a proxy for the submission, dropping quote_signal beats the baseline while keeping it makes things worse. The final model is a blend: for established lanes with 5+ historical loads I use the lane median directly, for sparse or new lanes I use LightGBM."
