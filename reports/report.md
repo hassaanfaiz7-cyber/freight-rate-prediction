@@ -107,7 +107,7 @@ All on the September-October hold-out, final model, clean rows.
 
 So I expect roughly $88 clean MAE on new-city loads against $54 elsewhere: worse, but about half the baseline's error on the same rows.
 
-**Price ranges.** I trained LightGBM quantile models for the 10th and 90th percentile. A good P10-P90 range should contain the actual price about 80% of the time. Raw coverage was 45%, and the misses were one-sided: 53% of actual prices landed above P90 and only 2% below P10. That is the same upward drift. Shifting both bounds by the level correction lifts coverage to 69% (average width $143). It is still short of 80%, so the ranges are also too narrow. I did not use them in the submission.
+**Price ranges.** I trained LightGBM quantile models for the 10th and 90th percentile. A good P10-P90 range should contain the actual price about 80% of the time. Raw coverage was 45%, and the misses were one-sided: 53% of actual prices landed above P90 and only 2% below P10. That is the same upward drift. Shifting both bounds by the level correction lifts coverage to 69% (average width $143). It is still short of 80%, so the ranges are also too narrow. As an extra (not used in the submission), I calibrated them: one factor stretches the distance from the point prediction to each bound, chosen on October (models trained January-September) so that 80% of October loads fall inside. The factor is 1.47. On months it was not tuned on, coverage is 81.2% in August (raw 67.6%) and 81.8% in September (raw 67.2%), each predicted by models trained on the months before. The cost is wider ranges: about $197-226 on average instead of $134-154.
 
 ![0.62](reports/figures/mae_by_distance_band.png)
 
@@ -129,5 +129,5 @@ I checked for the usual failure signs: there are no spikes, the line is not flat
 - **Short history.** Ten months contain only one cycle of each season, and no November or December. I cannot test holiday or year-end effects.
 - **Tree count**: 200 was the smallest count I tried and the best, so slightly fewer trees might be better still. It was chosen on the same folds I report, so the fold numbers are a little optimistic.
 - **New cities**: about $88 MAE vs $54 elsewhere. Simple regional features (state or region averages) would probably help.
-- **Price ranges are under-covered** (69% vs 80% before calibration).
+- **Price ranges** need the calibration step to reach 80% coverage (factor 1.47, tuned on October). In production I would re-tune it monthly.
 - **Next steps**: monitor weekly MAE and bias on new loads against a threshold and retrain monthly; alert if `market_index` moves outside the training range; check every new feature month by month for the kind of regime flip `quote_signal` showed.

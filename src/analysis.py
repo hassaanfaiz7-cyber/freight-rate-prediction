@@ -28,6 +28,7 @@ from src.data import (
     clean,
     distance_band,
     drop_target_outliers,
+    fold_split,
     load_train,
     load_validation,
     main_split,
@@ -46,6 +47,14 @@ matplotlib.use("Agg")  # render straight to files; no display needed
 NEW_CITY_COUNT = 8  # Nov-Dec has 8 cities never seen in training
 NEW_CITY_SEEDS = [42, 123, 456]
 QUANTILES = (0.10, 0.90)
+QUANTILE_PARAMS = {**LGBM_PARAMS, "objective": "quantile"}
+
+# Interval calibration: one stretch factor on the P10/P90 distances, tuned on
+# October (models trained Jan-Sep) to reach 80% coverage, then checked on
+# months it was not tuned on.
+TARGET_COVERAGE = 0.80
+CALIBRATION_MONTH = ("Oct", "2025-10-01", "2025-10-31")
+CHECK_MONTHS = [("Aug", "2025-08-01", "2025-08-31"), ("Sep", "2025-09-01", "2025-09-30")]
 WORST_LANE_MIN_LOADS = 5  # fewer clean loads than this and a lane's MAE is mostly luck
 
 # Chart colours: fixed categorical order, recessive greys for text and grid
@@ -190,9 +199,8 @@ def price_ranges(raw: pd.DataFrame, trees: int) -> pd.DataFrame:
     bounds suffer the same upward price drift.
     """
     train, val = main_split(raw)
-    quantile_params = {**LGBM_PARAMS, "objective": "quantile", "metric": "quantile"}
     low, high = (
-        predict_lgbm(fit_lgbm(train, trees, params={**quantile_params, "alpha": q}), val)
+        predict_lgbm(fit_lgbm(train, trees, params={**QUANTILE_PARAMS, "alpha": q}), val)
         for q in QUANTILES
     )
     level = fit_with_level_fix(train, VAL_START, trees)["level"]
@@ -210,6 +218,77 @@ def price_ranges(raw: pd.DataFrame, trees: int) -> pd.DataFrame:
                 "avg_width": (hi - lo).mean(),
             }
     return pd.DataFrame(rows).T.round(1)
+
+
+def month_intervals(raw: pd.DataFrame, eval_start: str, eval_end: str, trees: int):
+    """Actual, point, P10 and P90 for one month, from models trained on all months before it.
+
+    The quantile bounds get the point model's level correction, since both
+    suffer the same upward price drift.
+    """
+    train, month = fold_split(raw, eval_start, eval_end)
+    point_fit = fit_with_level_fix(train, eval_start, trees)
+    low, high = (
+        predict_lgbm(
+            {
+                **fit_lgbm(train, trees, params={**QUANTILE_PARAMS, "alpha": q}),
+                "level": point_fit["level"],
+            },
+            month,
+        )
+        for q in QUANTILES
+    )
+    return (
+        month["posted_rate"],
+        predict_lgbm(point_fit, month),
+        np.minimum(low, high),
+        np.maximum(low, high),
+    )
+
+
+def calibration_scale(actual, point, low, high) -> float:
+    """Smallest stretch of the P10/P90 distances that covers 80% of these loads.
+
+    For each load, how much the distance on its side of the point prediction
+    would have to grow to reach the actual price; the 80th percentile of that
+    is the factor. Distances are floored at $1 so a bound sitting on the point
+    prediction cannot divide by zero.
+    """
+    needed = np.where(
+        actual < point,
+        (point - actual) / (point - low).clip(lower=1.0),
+        (actual - point) / (high - point).clip(lower=1.0),
+    )
+    return float(np.quantile(needed, TARGET_COVERAGE))
+
+
+def interval_coverage(actual, point, low, high, scale: float) -> dict:
+    lower = point - scale * (point - low)
+    upper = point + scale * (high - point)
+    return {
+        "coverage_pct": ((actual >= lower) & (actual <= upper)).mean() * 100,
+        "avg_width": (upper - lower).mean(),
+    }
+
+
+def calibrated_ranges(raw: pd.DataFrame, trees: int) -> pd.DataFrame:
+    """Coverage before and after calibration, on the tuning month and on unseen months."""
+    months = [CALIBRATION_MONTH, *CHECK_MONTHS]
+    parts = {label: month_intervals(raw, start, end, trees) for label, start, end in months}
+    tuned_on = CALIBRATION_MONTH[0]
+    scale = calibration_scale(*parts[tuned_on])
+    rows = {}
+    for label, month_parts in parts.items():
+        raw_cov = interval_coverage(*month_parts, scale=1.0)
+        cal_cov = interval_coverage(*month_parts, scale=scale)
+        rows[f"{label} ({'tuned on' if label == tuned_on else 'not tuned on'})"] = {
+            "scale": scale,
+            "raw_coverage_pct": raw_cov["coverage_pct"],
+            "raw_avg_width": raw_cov["avg_width"],
+            "calibrated_coverage_pct": cal_cov["coverage_pct"],
+            "calibrated_avg_width": cal_cov["avg_width"],
+        }
+    return pd.DataFrame(rows).T.round(2)
 
 
 def plot_rolling_folds(folds: pd.DataFrame) -> None:
@@ -329,6 +408,11 @@ def main() -> None:
         f"New-city test: {NEW_CITY_COUNT} cities hidden, clean MAE ($)",
     )
     save_table(price_ranges(raw, trees), "price_ranges", "P10-P90 price ranges on Sep-Oct")
+    save_table(
+        calibrated_ranges(raw, trees),
+        "calibrated_ranges",
+        "P10-P90 ranges calibrated on October to 80% coverage (all rows)",
+    )
 
 
 if __name__ == "__main__":

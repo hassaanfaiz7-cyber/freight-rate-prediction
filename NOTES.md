@@ -725,3 +725,17 @@ P10-P90 (main split): raw coverage 44.8% (53% above P90), level-shifted 69.4%, w
 Feature importance: lane_rpm_enc 37%, straight_line_dist 26%, distance 18%, log_distance 6%, market_index 4%.
 
 Final predictions: 200 trees, October level factor **1.0196**. Validation min $174.14, max $7,248.34; median $/mile Dry Van 2.08 / Flatbed 2.26 / Reefer 2.36. December **$835-855, mean $846** (Thu $855, Sun $835), corr with market_index 0.95. score.py passes with the official command.
+
+### Fix 4 (optional extra): calibrated P10-P90 ranges
+`analysis.calibrated_ranges()`, output `reports/results/calibrated_ranges.csv`. Not part of the submitted file.
+- For a month, point, P10 and P90 come from models trained on all months before it. The bounds get the point model's level correction.
+- Calibrated range = point - s * (point - P10) to point + s * (P90 - point). s is the 80th percentile, over October loads, of the stretch each load would need to fall inside (models trained Jan-Sep). Distances are floored at $1.
+- **s = 1.47.** Coverage (all rows):
+
+| Month | Raw coverage | Raw avg width | Calibrated coverage | Calibrated avg width |
+|---|---|---|---|---|
+| Oct (tuned on) | 62.7% | $148 | 79.9% | $216 |
+| Aug (not tuned on) | 67.6% | $134 | 81.2% | $197 |
+| Sep (not tuned on) | 67.2% | $154 | 81.8% | $226 |
+
+The check months come before the tuning month in time (Nov-Dec has no labels, and Oct is the latest labelled month). Each check month is still predicted only by models trained on earlier months, and the factor never saw it. It's a fair out-of-sample check, though not a forward-in-time one.

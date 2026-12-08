@@ -1,0 +1,4 @@
+,scale,raw_coverage_pct,raw_avg_width,calibrated_coverage_pct,calibrated_avg_width
+Oct (tuned on),1.47,62.68,147.61,79.93,216.46
+Aug (not tuned on),1.47,67.56,134.13,81.21,196.69
+Sep (not tuned on),1.47,67.19,154.02,81.82,225.86

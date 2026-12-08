@@ -112,7 +112,7 @@ All randomness uses seed 42 (LightGBM bagging and feature sampling) or the fixed
 | Baseline metrics | `src.baseline` (printed) | 3, 5 |
 | `tree_count.csv`, `main_split.csv`, `rolling_folds.csv`, feature importance | `src.train` | 3, 5 |
 | `quote_signal_regimes.csv`, `price_level_by_month.csv` | `src.analysis` | 3, 4 |
-| `errors_by_*.csv`, `new_city_test.csv`, `price_ranges.csv` | `src.analysis` | 6 |
+| `errors_by_*.csv`, `new_city_test.csv`, `price_ranges.csv`, `calibrated_ranges.csv` | `src.analysis` | 6 |
 | Final predictions, level correction, December and sanity checks | `src.predict` (printed) | 7 |
 | `scorer_results/candidate_december.png` | `score.py` | 7 |
 
