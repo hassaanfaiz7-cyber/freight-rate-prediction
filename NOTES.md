@@ -568,3 +568,56 @@ Template read, predicted_rate mapped by load_id (row and column order kept), rou
 - New-city loads (1,447): median predicted $2.17/mile vs $2.14 for the rest, so they look normal, not defaulting to a flat value.
 - Highest $/mile predictions are short Texas Reefer hauls (~$3.3/mile, 70-116 mi), consistent with short hauls costing more per mile. No negatives.
 - Chart: reports/figures/predictions_vs_training.png.
+
+---
+
+## Step 6b: last-month level correction (adopted after step 6 first pass)
+
+### Finding
+Adding a bias column to the error tables showed most of the main-split error was level: clean MAE $86 with bias -$75, negative in every equipment type, distance band and week. On the rolling folds the (then) final model under-predicted in **every** fold: Jul -$28, Aug -$49, Sep -$82, Oct -$40 (the baseline's bias was mixed in sign). Cause: prices drifted upward through 2025 (median $/mile 2.03 in Jan to 2.16 in Oct, `reports/results/price_level_by_month.csv`), and no tree feature can extrapolate a trend. A model scored on the month after its training data always lags.
+
+### Decision
+`train.with_level_fix()`: multiply predictions by the median actual/predicted ratio on the most recent month the model did not train on. Folds and main split measure it on the early-stopping month (the model's gradient rows end before it). The final model measures it on **October** with a model trained on Jan-Sep (same 468 trees). Real-life version: a pricing desk checks last month's quotes against what loads actually paid and nudges the whole rate card.
+
+Why it's safe: it's a single number per model (1.006 to 1.028 on the folds, **1.0213** for the final model), it's measured on data before the evaluation window, and it was checked on all 4 folds before adoption (scratch test, then reproduced in train.py as "LGBM no level fix" vs "LGBM final").
+
+Caveat: the early-stopping month is also used to stop training, so the factor is measured on rows that influenced the tree count (not the trees themselves). It's a single scalar, so the optimism is small. In the final model the October check uses a model that never saw October at all.
+
+### Results (python -m src.train; these supersede all earlier tables)
+
+Main split (train Jan-Aug, validate Sep-Oct; 9,523 rows, 144 outliers, 588 unseen-lane rows):
+
+| Model | MAE all | RMSE all | MAPE all | MAE clean | RMSE clean | MAPE clean | seen | unseen | bias |
+|---|---|---|---|---|---|---|---|---|---|
+| Baseline | $144 | $643 | 6.2% | $88 | $134 | 3.7% | $82 | $183 | -$12 |
+| LGBM + quote_signal | $95 | $631 | 4.1% | $39 | $69 | 1.6% | $37 | $62 | -$15 |
+| LGBM unweighted | $123 | $637 | 5.5% | $67 | $96 | 3.0% | $66 | $92 | -$46 |
+| LGBM log-rate target | $129 | $641 | 5.4% | $73 | $107 | 3.0% | $73 | $77 | -$64 |
+| LGBM no level fix | $142 | $642 | 6.3% | $86 | $116 | 3.9% | $86 | $91 | -$75 |
+| **LGBM final** | **$124** | **$637** | **5.5%** | **$68** | **$97** | **3.0%** | **$67** | **$92** | **-$47** |
+
+(seen/unseen/bias are clean-row values.)
+
+Rolling folds, clean MAE (Jul/Aug/Sep/Oct, avg): Baseline 105/92/89/83 ($92); LGBM+qs 34/**115**/30/50 ($57); unweighted 53/54/73/61 ($60); no level fix 50/63/92/61 ($67); **final 52/56/74/50 ($58)**.
+Rolling folds, all-rows MAE avg: Baseline $146; +qs $111 (Aug $163, worse than baseline $141); unweighted $114; no level fix $120; **final $112** (Aug $106).
+Level factors per fold: 1.028, 1.006, 1.012, 1.021. Best iterations unchanged: 1093/652/68/58 -> 468 trees.
+
+Notes for honesty:
+- On Aug alone, unweighted+level fix ($54) edges the final model ($56). Weighting still wins on average ($58 vs $60) and clearly on Oct ($50 vs $61), so I kept it.
+- LGBM+quote_signal now averages $57, about level with the final model, but it is the worst model of all in Aug ($115, vs baseline $92). Nov-Dec look like Aug for quote_signal (correlation ~0), so it stays out.
+
+### Re-run analysis (python -m src.analysis), final model with level fix, Sep-Oct clean rows
+- Equipment: Dry Van $56, Flatbed $84, Reefer $84.
+- Distance: <300 $23, 300-700 $39, 700-1500 $62, 1500+ $116.
+- Seen $67 (8,801) vs unseen $92 (578). Unseen bias is +$7 while seen is -$50: the level fix helps seen lanes most.
+- Weeks: 36 $50, 37 $59, 38 $79, 39 $96 (market_index 0.871, bias -$89), 40 $75, 41-44 $62-67.
+- Worst lanes: long-haul Dry Van, 4-17 training loads; Montgomery->Phoenix $194.
+- New-city test (mean of 3 seeds): LGBM $95 vs baseline $178 on new-city loads; $68 vs $89 on the rest.
+- P10-P90: raw coverage 54.7% (44% above P90); after shifting both bounds by the level factor, 66.9% (31% above P90, 1.8% below P10), width ~$206. Still short of 80%: the ranges are also too narrow, not just shifted.
+
+### Final predictions (python -m src.predict)
+- Level correction measured on October: **1.0213**.
+- Validation: min $174.22, max $7,186.32. $/mile P1/P25/P50/P75/P99 = 1.79/2.04/2.19/2.37/3.01 (training 1.72/1.99/2.15/2.34/2.99): about 2% above the Jan-Oct average, which is the intended level correction toward recent prices. Median $/mile by equipment: Dry Van 2.09, Flatbed 2.26, Reefer 2.36 (training 2.05/2.22/2.31). New-city loads: median $2.22/mile vs $2.18 for the rest.
+- December: **$835-860, mean $849**. Weekday means: Thu $860, Fri $857, Wed $855, Tue $848, Mon $843, Sat $843, Sun $835. corr(market_index, prediction) = 0.94. The lane's October mean was $834 (3 loads: $841, $796, $865), so December sits ~2% above October, in line with the level correction, and well inside the year's $758-934 range.
+- **Updated plain-language explanation (6e)**: The December quote for this 360-mile Dry Van load moves in a weekly cycle between about $835 and $860. The movement comes from the market index: in the Nov-Dec data the index peaks every Thursday and dips every Sunday, so quotes are highest mid-to-late week and lowest on weekends. Day of week on its own adds almost nothing to the model; the weekly shape belongs to the market. The level, about $849, is close to the lane's October average ($834) and inside its range for the year. The market is much softer than in spring (index ~0.93 vs 1.30 in May), but from August to October prices held near normal despite a soft index, and the model follows that recent behaviour, plus a 2% correction for the upward price drift it measured on October.
+- score.py passes.

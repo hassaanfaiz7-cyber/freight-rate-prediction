@@ -1,3 +1,3 @@
-,n,MAE
-seen,8801,86.0
-unseen,578,91.5
+,n,MAE,bias
+seen,8801,66.7,-50.4
+unseen,578,92.1,7.4

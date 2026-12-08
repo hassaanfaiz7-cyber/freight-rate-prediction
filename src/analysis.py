@@ -32,6 +32,7 @@ from src.train import (
     FINAL_MODEL,
     LGBM_PARAMS,
     fit_lgbm,
+    fit_with_level_fix,
     main_split_parts,
     predict_lgbm,
 )
@@ -80,15 +81,41 @@ def quote_signal_regimes(raw: pd.DataFrame, nov_dec: pd.DataFrame) -> pd.DataFra
     return table
 
 
+def price_level_by_month(raw: pd.DataFrame) -> pd.DataFrame:
+    """Mean market_index vs how expensive loads were relative to their lane.
+
+    rel_price is the median of (rate per mile / lane median rate per mile), so
+    1.00 means loads were priced like a typical day on their lane.
+    """
+    train = drop_target_outliers(raw)
+    rpm = train["posted_rate"] / train["distance"]
+    rel = rpm / rpm.groupby([train["lane"], train["equipment"]]).transform("median")
+    month = train["date"].dt.month
+    table = pd.DataFrame(
+        {
+            "market_index": train["market_index"].groupby(month).mean(),
+            "rel_price": rel.groupby(month).median(),
+            "median_rpm": rpm.groupby(month).median(),
+        }
+    )
+    table.index = [MONTHS[m - 1] for m in table.index]
+    return table.round(3)
+
+
 def clean_mae_by(errors: pd.Series, groups: pd.Series) -> pd.DataFrame:
-    return errors.groupby(groups, observed=True).agg(n="count", MAE="mean").round(1)
+    """Load count, MAE and bias (mean predicted minus actual) per group."""
+    grouped = errors.groupby(groups, observed=True)
+    table = pd.DataFrame({"n": grouped.size(), "MAE": grouped.apply(lambda e: e.abs().mean())})
+    table["bias"] = grouped.mean()
+    return table.round(1)
 
 
-def worst_lanes(val, abs_err, train) -> pd.DataFrame:
+def worst_lanes(val, err, train) -> pd.DataFrame:
     """Lanes with the highest clean MAE, among lanes with enough loads to judge."""
     train_loads = train.groupby(["lane", "equipment"]).size().rename("train_loads")
     stats = (
-        abs_err.groupby([val["lane"], val["equipment"]])
+        err.abs()
+        .groupby([val["lane"], val["equipment"]])
         .agg(val_loads="count", MAE="mean")
         .join(train_loads)
         .fillna({"train_loads": 0})
@@ -102,13 +129,16 @@ def error_analysis(val, pred, outlier, seen, train) -> dict:
     """Clean-row MAE broken down by equipment, distance, seen/unseen, lane, week."""
     ok = ~outlier
     v = val[ok]
-    err = (v["posted_rate"] - pred[ok]).abs()
+    err = pred[ok] - v["posted_rate"]
+    week = v["date"].dt.isocalendar().week.rename("iso_week")
+    by_week = clean_mae_by(err, week)
+    by_week["market_index"] = v["market_index"].groupby(week).mean().round(3)
     return {
         "equipment": clean_mae_by(err, v["equipment"]),
         "distance_band": clean_mae_by(err, distance_band(v)),
         "seen_lane": clean_mae_by(err, seen[ok].map({True: "seen", False: "unseen"})),
         "worst_lanes": worst_lanes(v, err, train),
-        "week": clean_mae_by(err, v["date"].dt.isocalendar().week.rename("iso_week")),
+        "week": by_week,
     }
 
 
@@ -130,7 +160,7 @@ def new_city_test(raw: pd.DataFrame) -> pd.DataFrame:
         hidden = set(np.random.default_rng(seed).choice(cities, NEW_CITY_COUNT, replace=False))
 
         g, e = grad[~touches(grad, hidden)], es[~touches(es, hidden)]
-        pred = predict_lgbm(fit_lgbm(g, e), val)
+        pred = predict_lgbm(fit_with_level_fix(g, e), val)
         base, _, outlier = baseline_reference(pd.concat([g, e]), val)
         new = touches(val, hidden) & ~outlier
         rest = ~touches(val, hidden) & ~outlier
@@ -151,31 +181,31 @@ def new_city_test(raw: pd.DataFrame) -> pd.DataFrame:
 
 
 def price_ranges(raw: pd.DataFrame) -> pd.DataFrame:
-    """P10/P90 quantile models: how often the actual rate lands inside the range."""
+    """P10/P90 quantile models: how often the actual rate lands inside the range.
+
+    Shown raw and shifted by the point model's level correction, since both
+    bounds suffer the same upward price drift.
+    """
     grad, es, val = main_split_parts(raw)
+    quantile_params = {**LGBM_PARAMS, "objective": "quantile", "metric": "quantile"}
     low, high = (
-        predict_lgbm(
-            fit_lgbm(
-                grad,
-                es,
-                params={**LGBM_PARAMS, "objective": "quantile", "metric": "quantile", "alpha": q},
-            ),
-            val,
-        )
+        predict_lgbm(fit_lgbm(grad, es, params={**quantile_params, "alpha": q}), val)
         for q in QUANTILES
     )
-    lower, upper = np.minimum(low, high), np.maximum(low, high)
+    level = fit_with_level_fix(grad, es)["level"]
     _, _, outlier = baseline_reference(pd.concat([grad, es]), val)
     actual = val["posted_rate"]
     rows = {}
-    for name, mask in [("all rows", actual.notna()), ("clean rows", ~outlier)]:
-        a, lo, hi = actual[mask], lower[mask], upper[mask]
-        rows[name] = {
-            "coverage_pct": ((a >= lo) & (a <= hi)).mean() * 100,
-            "below_p10_pct": (a < lo).mean() * 100,
-            "above_p90_pct": (a > hi).mean() * 100,
-            "avg_width": (hi - lo).mean(),
-        }
+    for label, scale in [("raw", 1.0), ("level-corrected", level)]:
+        lower, upper = np.minimum(low, high) * scale, np.maximum(low, high) * scale
+        for subset, mask in [("all rows", actual.notna()), ("clean rows", ~outlier)]:
+            a, lo, hi = actual[mask], lower[mask], upper[mask]
+            rows[f"{label}, {subset}"] = {
+                "coverage_pct": ((a >= lo) & (a <= hi)).mean() * 100,
+                "below_p10_pct": (a < lo).mean() * 100,
+                "above_p90_pct": (a > hi).mean() * 100,
+                "avg_width": (hi - lo).mean(),
+            }
     return pd.DataFrame(rows).T.round(1)
 
 
@@ -264,9 +294,15 @@ def main() -> None:
         "corr(quote_signal, lane median RPM) by month",
     )
 
+    save_table(
+        price_level_by_month(raw),
+        "price_level_by_month",
+        "Market index vs price level relative to the lane, by month",
+    )
+
     grad, es, val = main_split_parts(raw)
     train = pd.concat([grad, es])
-    pred = predict_lgbm(fit_lgbm(grad, es), val)
+    pred = predict_lgbm(fit_with_level_fix(grad, es), val)
     base, seen, outlier = baseline_reference(train, val)
 
     titles = {

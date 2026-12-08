@@ -46,15 +46,16 @@ MIN_RPM = 0.10  # floor so a prediction can never be zero or negative
 
 FINAL_MODEL = "LGBM final"
 
-# Keyword arguments for fit_lgbm(). The final model is recency-weighted,
-# rate-per-mile target, without quote_signal.
+# Each variant changes one thing from the final model, which is recency-weighted,
+# rate-per-mile target, no quote_signal, with the last-month level correction.
 VARIANTS = {
     "LGBM + quote_signal": {"with_qs": True},
     "LGBM unweighted": {"weighted": False},
     "LGBM log-rate target": {"target": "log_rate"},
+    "LGBM no level fix": {"level_fix": False},
     FINAL_MODEL: {},
 }
-FOLD_VARIANTS = ["LGBM + quote_signal", "LGBM unweighted", FINAL_MODEL]
+FOLD_VARIANTS = ["LGBM + quote_signal", "LGBM unweighted", "LGBM no level fix", FINAL_MODEL]
 
 
 def get_target(df: pd.DataFrame, target: str) -> pd.Series:
@@ -102,7 +103,32 @@ def fit_lgbm(
             valid_sets=[es_set],
             callbacks=[lgb.early_stopping(EARLY_STOP_PATIENCE, verbose=False)],
         )
-    return {"model": model, "encodings": encodings, "with_qs": with_qs, "target": target}
+    return {
+        "model": model,
+        "encodings": encodings,
+        "with_qs": with_qs,
+        "target": target,
+        "level": 1.0,
+    }
+
+
+def with_level_fix(fit: dict, recent: pd.DataFrame, history: pd.DataFrame) -> dict:
+    """Scale predictions by the median actual/predicted ratio on recent loads.
+
+    Prices drifted upward through 2025 and no feature can extrapolate a trend,
+    so the model runs a few percent low on the month after its training data.
+    Like a pricing desk checking last month's quotes against what loads paid,
+    this measures that gap on a month the model never trained on. history
+    (the rows before recent) is the reference for skipping outlier rows.
+    """
+    _, _, outlier = baseline_reference(history, recent)
+    ratio = recent["posted_rate"] / predict_lgbm(fit, recent)
+    return {**fit, "level": float(ratio[~outlier].median())}
+
+
+def fit_with_level_fix(grad: pd.DataFrame, es: pd.DataFrame, **options) -> dict:
+    """fit_lgbm on grad rows, then measure the level correction on the es month."""
+    return with_level_fix(fit_lgbm(grad, es, **options), es, grad)
 
 
 def predict_lgbm(fit: dict, df: pd.DataFrame) -> pd.Series:
@@ -110,8 +136,8 @@ def predict_lgbm(fit: dict, df: pd.DataFrame) -> pd.Series:
     X = build_features(df, fit["encodings"], fit["with_qs"])
     raw = pd.Series(fit["model"].predict(X), index=df.index)
     if fit["target"] == "rpm":
-        return raw.clip(lower=MIN_RPM) * df["distance"]
-    return np.exp(raw)
+        return raw.clip(lower=MIN_RPM) * df["distance"] * fit["level"]
+    return np.exp(raw) * fit["level"]
 
 
 def score_split(grad, es, evaluation, variants) -> list[dict]:
@@ -123,15 +149,26 @@ def score_split(grad, es, evaluation, variants) -> list[dict]:
     """
     actual = evaluation["posted_rate"]
     base, seen, outlier = baseline_reference(pd.concat([grad, es]), evaluation)
-    rows = [{"model": "Baseline", **evaluate(actual, base, outlier, seen), "best_iteration": 0}]
+    rows = [
+        {
+            "model": "Baseline",
+            **evaluate(actual, base, outlier, seen),
+            "best_iteration": 0,
+            "level": 1.0,
+        }
+    ]
     for name in variants:
-        fit = fit_lgbm(grad, es, **VARIANTS[name])
-        pred = predict_lgbm(fit, evaluation)
+        options = dict(VARIANTS[name])
+        if options.pop("level_fix", True):
+            fit = fit_with_level_fix(grad, es, **options)
+        else:
+            fit = fit_lgbm(grad, es, **options)
         rows.append(
             {
                 "model": name,
-                **evaluate(actual, pred, outlier, seen),
+                **evaluate(actual, predict_lgbm(fit, evaluation), outlier, seen),
                 "best_iteration": fit["model"].best_iteration,
+                "level": fit["level"],
             }
         )
     return rows
@@ -170,6 +207,7 @@ def run_rolling_folds(raw: pd.DataFrame) -> pd.DataFrame:
     print(pivot.assign(Avg=pivot.mean(axis=1)).round(0).to_string())
     final = table[table["model"] == FINAL_MODEL]
     print(f"\nFinal model best iterations: {final['best_iteration'].tolist()}")
+    print(f"Final model level corrections: {final['level'].round(3).tolist()}")
     return table
 
 

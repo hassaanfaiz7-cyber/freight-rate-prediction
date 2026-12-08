@@ -1,11 +1,11 @@
 lane,equipment,val_loads,MAE,train_loads,distance
-Montgomery->Phoenix,Dry Van,7,240.5,8.0,2074.5
-Mobile->Phoenix,Dry Van,7,218.1,15.0,1932.5
-Bakersfield->Cincinnati,Dry Van,7,203.9,17.0,1986.4
-Phoenix->Baton Rouge,Dry Van,7,188.1,17.0,1619.0
-El Paso->Kansas City,Dry Van,5,170.0,14.0,1339.0
-Phoenix->Hartford,Dry Van,7,162.3,8.0,2990.4
-Atlanta->Bakersfield,Dry Van,7,159.3,8.0,2031.1
-Hartford->El Paso,Dry Van,6,146.7,4.0,2481.9
-Lexington->Los Angeles,Dry Van,5,144.3,12.0,2245.6
-Bakersfield->Philadelphia,Reefer,5,139.9,6.0,2801.7
+Montgomery->Phoenix,Dry Van,7,193.7,8.0,2074.5
+Mobile->Phoenix,Dry Van,7,173.8,15.0,1932.5
+Bakersfield->Cincinnati,Dry Van,7,158.0,17.0,1986.4
+Phoenix->Baton Rouge,Dry Van,7,150.5,17.0,1619.0
+El Paso->Kansas City,Dry Van,5,137.9,14.0,1339.0
+Bakersfield->Albany,Dry Van,5,128.4,4.0,2950.5
+Phoenix->Hartford,Dry Van,7,114.8,8.0,2990.4
+Atlanta->Bakersfield,Dry Van,7,112.9,8.0,2031.1
+Hartford->El Paso,Dry Van,6,110.0,4.0,2481.9
+Richmond->Mobile,Dry Van,5,109.8,6.0,932.2
