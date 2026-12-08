@@ -4,22 +4,20 @@ Predicts the posted rate (total dollars) of truckloads for November-December 202
 
 - Report: [`reports/report.pdf`](reports/report.pdf) (same content in [`reports/report.md`](reports/report.md))
 - Predictions: [`validation_predictions.csv`](validation_predictions.csv)
-- December chart inputs, filled in place: [`december-chart-inputs.csv`](december-chart-inputs.csv)
+- December chart inputs, filled in place: [`data/december_chart_inputs.csv`](data/december_chart_inputs.csv)
 - Decision log, with the reason for every choice: [`NOTES.md`](NOTES.md)
 
 ## Task
 
 From the starter README:
 
-1. Train and validate a model using the training file (`train-test.csv` in this repo).
-2. Predict every load in the validation file (`validation.csv`). Each load has a unique `load_id`.
-3. Fill the matching `predicted_rate` values in the template (`validation-predictions-template.csv`) and save it as `validation_predictions.csv`.
-4. Predict every row in the December chart file (`december-chart-inputs.csv`) by filling its `predicted_rate` column.
+1. Train and validate a model using the training file (`data/train_test.csv`).
+2. Predict every load in the validation file (`data/validation.csv`). Each load has a unique `load_id`.
+3. Fill the matching `predicted_rate` values in the template (`data/validation_predictions_template.csv`) and save it as `validation_predictions.csv`.
+4. Predict every row in the December chart file (`data/december_chart_inputs.csv`) by filling its `predicted_rate` column.
 5. Run the provided scorer, which validates both files and creates `scorer_results/candidate_december.png`.
 
 Submission: a GitHub repository with code, dependencies and run instructions; `validation_predictions.csv`; a PDF or DOCX report covering validation, the data split and `candidate_december.png`; and a 2-3 minute Loom.
-
-The data files sit in the project root with hyphenated names, not in a `data/` folder as the starter README says. The commands below use the real paths.
 
 ## Approach in brief
 
@@ -53,6 +51,7 @@ Rolling folds, clean MAE:
 ## Repository structure
 
 ```
+data/               provided CSVs (official names); december_chart_inputs.csv is filled in place
 src/config.py       paths, seed, split dates, thresholds
 src/data.py         loading, cleaning, outlier rule, date splits
 src/features.py     feature matrix and target encodings
@@ -82,7 +81,7 @@ python -m src.baseline
 python -m src.train
 python -m src.analysis
 python -m src.predict
-python score.py --predictions validation_predictions.csv --december-predictions december-chart-inputs.csv
+python score.py --predictions validation_predictions.csv --december-predictions data/december_chart_inputs.csv
 python -m src.report_pdf
 ```
 
@@ -97,7 +96,7 @@ python -m src.baseline
 python -m src.train
 python -m src.analysis
 python -m src.predict
-python score.py --predictions validation_predictions.csv --december-predictions december-chart-inputs.csv
+python score.py --predictions validation_predictions.csv --december-predictions data/december_chart_inputs.csv
 python -m src.report_pdf
 ```
 

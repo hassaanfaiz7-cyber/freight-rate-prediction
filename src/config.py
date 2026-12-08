@@ -2,13 +2,13 @@
 
 from pathlib import Path
 
-# The provided CSVs live in the project root (no data/ subfolder)
 ROOT = Path(__file__).parent.parent
+DATA_DIR = ROOT / "data"
 
-TRAIN_FILE = ROOT / "train-test.csv"
-VALID_FILE = ROOT / "validation.csv"
-DECEMBER_FILE = ROOT / "december-chart-inputs.csv"
-TEMPLATE_FILE = ROOT / "validation-predictions-template.csv"
+TRAIN_FILE = DATA_DIR / "train_test.csv"
+VALID_FILE = DATA_DIR / "validation.csv"
+DECEMBER_FILE = DATA_DIR / "december_chart_inputs.csv"
+TEMPLATE_FILE = DATA_DIR / "validation_predictions_template.csv"
 PREDICTIONS_OUT = ROOT / "validation_predictions.csv"
 
 FIGURES_DIR = ROOT / "reports" / "figures"

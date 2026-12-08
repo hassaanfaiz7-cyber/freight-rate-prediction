@@ -1,7 +1,7 @@
 """Fit the final model on all Jan-Oct data and write both deliverable files.
 
 - validation_predictions.csv: template order and columns, predicted_rate filled.
-- december-chart-inputs.csv: predicted_rate filled in place, other columns untouched.
+- data/december_chart_inputs.csv: predicted_rate filled in place, other columns untouched.
 
 The tree count is the average best iteration from the rolling folds, so no
 early stopping ever looks at the period being predicted. Run src.train first.
