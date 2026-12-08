@@ -140,14 +140,11 @@ def main_split(raw: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     return train, val
 
 
-def fold_split(raw: pd.DataFrame, grad_end, es_start, eval_start, eval_end):
-    """Return (gradient rows, early-stop rows, eval rows) for one rolling fold.
+def fold_split(raw: pd.DataFrame, eval_start: str, eval_end: str):
+    """Return (training rows before eval_start, eval rows) for one rolling fold.
 
-    Outliers are dropped from everything before the eval month; the eval month
-    keeps them.
+    Outliers are dropped from the training months only; the eval month keeps them.
     """
-    before = drop_target_outliers(raw[raw["date"] < eval_start])
-    grad = before[before["date"] <= grad_end]
-    es = before[before["date"] >= es_start]
+    train = drop_target_outliers(raw[raw["date"] < eval_start])
     evaluation = raw[raw["date"].between(eval_start, eval_end)].copy()
-    return grad, es, evaluation
+    return train, evaluation

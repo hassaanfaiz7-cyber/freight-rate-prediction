@@ -1,5 +1,5 @@
 ,coverage_pct,below_p10_pct,above_p90_pct,avg_width
-"raw, all rows",54.7,1.1,44.2,203.4
-"raw, clean rows",55.6,0.4,44.1,203.5
-"level-corrected, all rows",66.9,1.8,31.3,205.9
-"level-corrected, clean rows",67.9,1.1,31.0,206.0
+"raw, all rows",44.8,1.9,53.2,140.5
+"raw, clean rows",45.5,1.2,53.3,140.5
+"level-corrected, all rows",69.4,6.5,24.1,143.4
+"level-corrected, clean rows",70.5,5.8,23.7,143.5

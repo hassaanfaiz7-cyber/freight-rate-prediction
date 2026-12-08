@@ -3,8 +3,8 @@
 - validation_predictions.csv: template order and columns, predicted_rate filled.
 - data/december_chart_inputs.csv: predicted_rate filled in place, other columns untouched.
 
-The tree count is the average best iteration from the rolling folds, so no
-early stopping ever looks at the period being predicted. Run src.train first.
+The tree count is the one src.train chose on the rolling folds, so nothing
+from Nov-Dec is used to pick anything. Run src.train first.
 
 Usage (from project root):
     python -m src.predict
@@ -20,35 +20,17 @@ from src.config import (
     DECEMBER_FILE,
     FIGURES_DIR,
     PREDICTIONS_OUT,
-    ROLLING_FOLDS_FILE,
     TEMPLATE_FILE,
 )
 from src.data import clean, drop_target_outliers, load_december, load_train, load_validation
-from src.train import FINAL_MODEL, fit_lgbm, predict_lgbm, with_level_fix
+from src.train import chosen_tree_count, fit_with_level_fix, predict_lgbm
 
 matplotlib.use("Agg")
 
 CHART_LANE = ("Lexington->Fort Wayne", "Dry Van")
-LAST_MONTH_START = "2025-10-01"
-
-
-def fit_final_model(train_raw: pd.DataFrame, train: pd.DataFrame, trees: int) -> dict:
-    """Fit on all clean Jan-Oct rows; measure the level correction on October.
-
-    The correction comes from a model trained on Jan-Sep predicting October,
-    the same "train on the past, check on the latest month" step the rolling
-    folds used.
-    """
-    october = train_raw["date"] >= LAST_MONTH_START
-    history = drop_target_outliers(train_raw[~october])
-    checker = with_level_fix(fit_lgbm(history, num_rounds=trees), train_raw[october], history)
-    print(f"Level correction measured on October: {checker['level']:.4f}")
-    return {**fit_lgbm(train, num_rounds=trees), "level": checker["level"]}
-
-
-def final_tree_count() -> int:
-    folds = pd.read_csv(ROLLING_FOLDS_FILE)
-    return round(folds.loc[folds["model"] == FINAL_MODEL, "best_iteration"].mean())
+# First prediction day. The level correction is measured on the month before it
+# (October) by a model trained on Jan-Sep, exactly as in the rolling folds.
+PREDICT_START = "2025-11-01"
 
 
 def check_positive_finite(pred: pd.Series, label: str) -> None:
@@ -227,9 +209,10 @@ def main() -> None:
     val = clean(val_raw)
     train = drop_target_outliers(train_raw)
 
-    trees = final_tree_count()
+    trees = chosen_tree_count()
     print(f"Fitting final model on {len(train):,} Jan-Oct rows with {trees} trees")
-    fit = fit_final_model(train_raw, train, trees)
+    fit = fit_with_level_fix(train, PREDICT_START, trees)
+    print(f"Level correction measured on October: {fit['level']:.4f}")
 
     pred = write_validation_predictions(fit, val)
     dec = write_december(fit, train_raw, val_raw)

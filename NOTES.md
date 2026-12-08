@@ -650,3 +650,78 @@ reports/loom_prep.md -> reports/loom_prep.pdf (4 pages): timed 2:45 script (~430
 ### 7f. Public-repo check
 - Searched all tracked and to-be-tracked text files, and the full git history, for personal Windows paths, AppData, the user's name and email, and key/token patterns. Nothing found (only a variable called `token` in report_pdf.py).
 - .gitignore excludes CLAUDE.md, the assessment PDF (*.pdf except reports/report.pdf), caches, .claude/, MORNING_SUMMARY.md, reports/loom_prep.* and scorer_results/.
+
+---
+
+## Morning review fixes (2026-12-08)
+
+### Fix 1: official file names
+Moved the provided CSVs (git mv, contents unchanged) to `data/train_test.csv`, `data/validation.csv`, `data/validation_predictions_template.csv`, `data/december_chart_inputs.csv`, so the official command works as written:
+`python score.py --predictions validation_predictions.csv --december-predictions data/december_chart_inputs.csv`. Paths live only in src/config.py (`DATA_DIR`). README updated. Predictions were byte-identical after the move.
+
+### Fix 2: level-correction leak check
+Printed the actual date ranges each fold used (old code, with early stopping):
+
+| Fold | Trees fit on | Factor measured on (= early-stop month) | Evaluated on |
+|---|---|---|---|
+| Jul | Jan 1 - May 31 | Jun | Jul |
+| Aug | Jan 1 - Jun 30 | Jul | Aug |
+| Sep | Jan 1 - Jul 31 | Aug | Sep |
+| Oct | Jan 1 - Aug 31 | Sep | Oct |
+| Main split | Jan 1 - Jul 31 | Aug | Sep-Oct |
+| Final model | checker trained Jan-Sep | Oct | Nov-Dec |
+
+**Verdict: no leak.** No fold measured the factor on its own evaluation month, and the trees that measured it never trained on the month it was measured on. The one weak spot: that month was also the early-stopping month, so it influenced the tree count (not the trees). Fix 3 removes early stopping, which closes this completely.
+
+### Fix 3: fixed tree count chosen on the folds
+- Early stopping removed everywhere. Each fold now trains on **all** months before the evaluated month (before, the month before was held out for early stopping), with a fixed tree count. The level factor comes from a separate "checker" model trained on everything before the last training month, predicting that month (`train.fit_with_level_fix`). This is exactly the procedure the final model uses (checker Jan-Sep -> October factor; final model Jan-Oct).
+- Months the factor is measured on (new code): Jul fold -> Jun, Aug -> Jul, Sep -> Aug, Oct -> Sep, main split -> Aug, final -> Oct. Always before the evaluated month; never seen by the checker.
+- Tree search (`train.choose_tree_count`, `reports/results/tree_count.csv`), clean MAE of the final model on the folds:
+
+| Trees | Jul | Aug | Sep | Oct | Avg |
+|---|---|---|---|---|---|
+| **200** | 71.9 | 51.4 | 63.8 | 60.9 | **62.0** |
+| 400 | 70.3 | 51.5 | 66.0 | 62.1 | 62.5 |
+| 600 | 69.7 | 51.5 | 67.3 | 63.4 | 63.0 |
+| 800 | 69.6 | 51.5 | 68.0 | 64.4 | 63.4 |
+| 1000 | 69.0 | 51.2 | 68.7 | 65.0 | 63.5 |
+
+Chosen: **200 trees** (best average; ties on whole dollars would go to the smaller count). Each model is fit once with 1,000 trees and smaller counts use its first trees (`num_iteration`), which is identical to training that many trees. Caveats: 200 is the edge of the grid, and it was chosen on the same folds I report, so the fold numbers are slightly optimistic.
+
+### Before / after (these supersede all earlier tables)
+
+Main split (train Jan-Aug, validate Sep-Oct):
+
+| Model | MAE all | RMSE all | MAPE all | MAE clean | RMSE clean | MAPE clean | seen | unseen | bias |
+|---|---|---|---|---|---|---|---|---|---|
+| Baseline | $144 | $643 | 6.2% | $88 | $134 | 3.7% | $82 | $183 | -$12 |
+| LGBM + quote_signal | $109 | $634 | 4.6% | $54 | $81 | 2.2% | $52 | $74 | -$38 |
+| LGBM unweighted | $117 | $636 | 5.1% | $62 | $91 | 2.6% | $60 | $85 | -$45 |
+| LGBM log-rate target | $108 | $633 | 4.8% | $52 | $79 | 2.3% | $52 | $63 | -$32 |
+| LGBM no level fix | $139 | $642 | 6.0% | $84 | $115 | 3.6% | $84 | $84 | -$77 |
+| **LGBM final** | **$110** | **$634** | **4.8%** | **$54** | **$82** | **2.3%** | **$52** | **$87** | **-$29** |
+
+Before (early stopping, 468 trees): final $124 all / $68 clean.
+
+Rolling folds, clean MAE (Jul/Aug/Sep/Oct, avg):
+- Baseline 105/92/89/83 ($92)
+- LGBM + quote_signal 39/**102**/62/54 ($64)
+- LGBM unweighted 69/52/72/57 ($62)
+- LGBM no level fix 46/58/96/56 ($64)
+- **LGBM final 72/51/64/61 ($62)**. Before: 52/56/74/50 ($58).
+
+All rows, avg: baseline $146, final $116 (before $112), no level fix $118, unweighted $116, +qs $118.
+Level factors per fold: 1.029, 1.006, 1.021, 1.039. Clean bias: no level fix -4/-40/-91/-38 (still under-predicts every fold); final +66/-27/-43/+53.
+
+**What changed in the conclusions (be honest about this):**
+- The old fold numbers flattered the level correction. Old fold models were one month staler (the month before evaluation was held out for early stopping), which inflated the drift the correction fixes. Under the corrected protocol the correction helps Aug ($51 vs $58) and Sep ($64 vs $96) but hurts Jul ($72 vs $46) and Oct ($61 vs $56), where it overshoots. Average $62 vs $64 clean, $116 vs $118 all rows. **I kept it**: it wins on average and in August (the Nov-Dec proxy), but it is a modest win, and the report now says so.
+- Recency weighting now ties on the folds ($62 vs $62) and wins on the main split ($54 vs $62). Kept (no change to the locked model; flagged in MORNING_SUMMARY for review).
+- The log-rate target is level with the final model on the main split ($52 vs $54). Not run on the folds; kept RPM per the locked plan.
+- quote_signal is still the worst model in August ($102 vs baseline $92). Decision unchanged.
+
+Analysis (final model, Sep-Oct clean): Dry Van $43, Reefer $66, Flatbed $70.5; distance <300 $15, 300-700 $28, 700-1500 $48, 1500+ $96 (baseline $163); seen $52 vs unseen $87; worst lane Montgomery->Phoenix $165; weeks 38-39 $67/$91 (bias -$86.5 in week 39), Oct weeks $42-47.
+New-city test (mean of 3 seeds): LGBM $88.0 vs baseline $177.6 on new-city loads; $53.9 vs $88.8 on the rest.
+P10-P90 (main split): raw coverage 44.8% (53% above P90), level-shifted 69.4%, width $143.
+Feature importance: lane_rpm_enc 37%, straight_line_dist 26%, distance 18%, log_distance 6%, market_index 4%.
+
+Final predictions: 200 trees, October level factor **1.0196**. Validation min $174.14, max $7,248.34; median $/mile Dry Van 2.08 / Flatbed 2.26 / Reefer 2.36. December **$835-855, mean $846** (Thu $855, Sun $835), corr with market_index 0.95. score.py passes with the official command.

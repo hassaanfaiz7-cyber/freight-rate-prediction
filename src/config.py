@@ -22,20 +22,20 @@ SEED = 42
 TRAIN_END = "2025-08-31"
 VAL_START = "2025-09-01"
 
-# Inside Jan-Aug, gradient updates use Jan-Jul and Aug drives early stopping,
-# so Sep-Oct never influences any modelling choice.
-LGBM_TRAIN_END = "2025-07-31"
-LGBM_EARLY_STOP_START = "2025-08-01"
-
-# Rolling folds: (label, gradient end, early-stop start, eval start, eval end).
-# Each fold trains on everything before the eval month. Aug matters most:
-# quote_signal is unrelated to price there, exactly as in Nov-Dec.
+# Rolling folds: (label, eval start, eval end). Each fold trains on every month
+# before the eval month. Aug matters most: quote_signal is unrelated to price
+# there, exactly as in Nov-Dec.
 FOLDS = [
-    ("Jul", "2025-05-31", "2025-06-01", "2025-07-01", "2025-07-31"),
-    ("Aug", "2025-06-30", "2025-07-01", "2025-08-01", "2025-08-31"),
-    ("Sep", "2025-07-31", "2025-08-01", "2025-09-01", "2025-09-30"),
-    ("Oct", "2025-08-31", "2025-09-01", "2025-10-01", "2025-10-31"),
+    ("Jul", "2025-07-01", "2025-07-31"),
+    ("Aug", "2025-08-01", "2025-08-31"),
+    ("Sep", "2025-09-01", "2025-09-30"),
+    ("Oct", "2025-10-01", "2025-10-31"),
 ]
+
+# Fixed tree counts tried on the rolling folds; the best average clean MAE wins
+# (ties go to the smaller count). No early stopping anywhere.
+TREE_GRID = [200, 400, 600, 800, 1000]
+TREE_COUNT_FILE = RESULTS_DIR / "tree_count.csv"
 
 # Rates outside [LOW, HIGH] x their typical rate per mile are treated as
 # data-entry errors (e.g. $14/mile on a 315-mile lane). Dropped from training

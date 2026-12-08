@@ -22,6 +22,7 @@ from src.config import (
     FOLDS,
     RESULTS_DIR,
     ROLLING_FOLDS_FILE,
+    VAL_START,
 )
 from src.data import (
     clean,
@@ -29,13 +30,14 @@ from src.data import (
     drop_target_outliers,
     load_train,
     load_validation,
+    main_split,
 )
 from src.train import (
     FINAL_MODEL,
     LGBM_PARAMS,
+    chosen_tree_count,
     fit_lgbm,
     fit_with_level_fix,
-    main_split_parts,
     predict_lgbm,
 )
 
@@ -147,22 +149,22 @@ def touches(df: pd.DataFrame, cities: set) -> pd.Series:
     return df["pickup"].isin(cities) | df["delivery"].isin(cities)
 
 
-def new_city_test(raw: pd.DataFrame) -> pd.DataFrame:
+def new_city_test(raw: pd.DataFrame, trees: int) -> pd.DataFrame:
     """Hide 8 random cities from training and score Sep-Oct loads touching them.
 
     Estimates the error on the ~12% of Nov-Dec loads that involve a city the
     model has never seen. Repeated over 3 seeds because the result depends on
     which cities are drawn.
     """
-    grad, es, val = main_split_parts(raw)
-    cities = sorted(set(grad["pickup"]) | set(grad["delivery"]))
+    train, val = main_split(raw)
+    cities = sorted(set(train["pickup"]) | set(train["delivery"]))
     rows = []
     for seed in NEW_CITY_SEEDS:
         hidden = set(np.random.default_rng(seed).choice(cities, NEW_CITY_COUNT, replace=False))
 
-        g, e = grad[~touches(grad, hidden)], es[~touches(es, hidden)]
-        pred = predict_lgbm(fit_with_level_fix(g, e), val)
-        base, _, outlier = baseline_reference(pd.concat([g, e]), val)
+        kept = train[~touches(train, hidden)]
+        pred = predict_lgbm(fit_with_level_fix(kept, VAL_START, trees), val)
+        base, _, outlier = baseline_reference(kept, val)
         new = touches(val, hidden) & ~outlier
         rest = ~touches(val, hidden) & ~outlier
         actual = val["posted_rate"]
@@ -181,20 +183,20 @@ def new_city_test(raw: pd.DataFrame) -> pd.DataFrame:
     return table.round(1)
 
 
-def price_ranges(raw: pd.DataFrame) -> pd.DataFrame:
+def price_ranges(raw: pd.DataFrame, trees: int) -> pd.DataFrame:
     """P10/P90 quantile models: how often the actual rate lands inside the range.
 
     Shown raw and shifted by the point model's level correction, since both
     bounds suffer the same upward price drift.
     """
-    grad, es, val = main_split_parts(raw)
+    train, val = main_split(raw)
     quantile_params = {**LGBM_PARAMS, "objective": "quantile", "metric": "quantile"}
     low, high = (
-        predict_lgbm(fit_lgbm(grad, es, params={**quantile_params, "alpha": q}), val)
+        predict_lgbm(fit_lgbm(train, trees, params={**quantile_params, "alpha": q}), val)
         for q in QUANTILES
     )
-    level = fit_with_level_fix(grad, es)["level"]
-    _, _, outlier = baseline_reference(pd.concat([grad, es]), val)
+    level = fit_with_level_fix(train, VAL_START, trees)["level"]
+    _, _, outlier = baseline_reference(train, val)
     actual = val["posted_rate"]
     rows = {}
     for label, scale in [("raw", 1.0), ("level-corrected", level)]:
@@ -301,9 +303,9 @@ def main() -> None:
         "Market index vs price level relative to the lane, by month",
     )
 
-    grad, es, val = main_split_parts(raw)
-    train = pd.concat([grad, es])
-    pred = predict_lgbm(fit_with_level_fix(grad, es), val)
+    trees = chosen_tree_count()
+    train, val = main_split(raw)
+    pred = predict_lgbm(fit_with_level_fix(train, VAL_START, trees), val)
     base, seen, outlier = baseline_reference(train, val)
 
     titles = {
@@ -322,11 +324,11 @@ def main() -> None:
     print(f"\nCharts saved to {FIGURES_DIR}")
 
     save_table(
-        new_city_test(raw),
+        new_city_test(raw, trees),
         "new_city_test",
         f"New-city test: {NEW_CITY_COUNT} cities hidden, clean MAE ($)",
     )
-    save_table(price_ranges(raw), "price_ranges", "P10-P90 price ranges on Sep-Oct")
+    save_table(price_ranges(raw, trees), "price_ranges", "P10-P90 price ranges on Sep-Oct")
 
 
 if __name__ == "__main__":
