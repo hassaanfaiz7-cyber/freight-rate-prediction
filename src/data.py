@@ -10,7 +10,10 @@ import pandas as pd
 
 from src.config import (
     DECEMBER_FILE,
+    DIST_BINS,
+    DIST_LABELS,
     DIST_RATIO_THRESHOLD,
+    MIN_LANE_LOADS,
     OUTLIER_HIGH,
     OUTLIER_LOW,
     TRAIN_END,
@@ -40,6 +43,10 @@ def haversine_miles(df: pd.DataFrame) -> pd.Series:
     la1, lo1, la2, lo2 = [np.radians(df[c]) for c in LATLON_COLS]
     a = np.sin((la2 - la1) / 2) ** 2 + np.cos(la1) * np.cos(la2) * np.sin((lo2 - lo1) / 2) ** 2
     return 2 * EARTH_RADIUS_MI * np.arcsin(np.sqrt(a))
+
+
+def distance_band(df: pd.DataFrame) -> pd.Series:
+    return pd.cut(df["distance"], DIST_BINS, labels=DIST_LABELS)
 
 
 def fix_negative_weights(df: pd.DataFrame) -> pd.DataFrame:
@@ -90,16 +97,37 @@ def clean(df: pd.DataFrame) -> pd.DataFrame:
     return flag_distance_anomalies(df)
 
 
-def drop_target_outliers(df: pd.DataFrame) -> pd.DataFrame:
-    """Drop rows priced above 2x or below 0.5x their lane+equipment median.
+def reference_rpm(train: pd.DataFrame, rows: pd.DataFrame) -> pd.Series:
+    """Typical rate per mile for each row, learned from training rows.
 
-    Call on training rows only; medians come from the rows passed in.
+    Lane median when the lane+equipment has at least MIN_LANE_LOADS training
+    loads, otherwise the median of the same equipment and distance band.
     """
-    lane_median = df.groupby(["lane", "equipment"])["posted_rate"].transform("median")
-    ratio = df["posted_rate"] / lane_median
-    keep = ratio.between(OUTLIER_LOW, OUTLIER_HIGH)
-    print(f"Dropped {int((~keep).sum())} target outliers from {len(df):,} training rows")
-    return df[keep].copy()
+    rpm = train["posted_rate"] / train["distance"]
+    lane_stats = rpm.groupby([train["lane"], train["equipment"]]).agg(["median", "count"])
+    band_median = rpm.groupby([train["equipment"], distance_band(train)], observed=True).median()
+
+    lane_keys = pd.MultiIndex.from_arrays([rows["lane"], rows["equipment"]])
+    lane = lane_stats.reindex(lane_keys)
+    band_keys = pd.MultiIndex.from_arrays([rows["equipment"], distance_band(rows)])
+    band = band_median.reindex(band_keys).to_numpy()
+    use_lane = (lane["count"] >= MIN_LANE_LOADS).to_numpy()
+    return pd.Series(np.where(use_lane, lane["median"].to_numpy(), band), index=rows.index)
+
+
+def is_outlier(rows: pd.DataFrame, reference: pd.Series) -> pd.Series:
+    ratio = rows["posted_rate"] / rows["distance"] / reference
+    return ~ratio.between(OUTLIER_LOW, OUTLIER_HIGH)
+
+
+def drop_target_outliers(df: pd.DataFrame) -> pd.DataFrame:
+    """Drop rows priced above 2x or below 0.5x their typical rate per mile.
+
+    Call on training rows only; the reference comes from the rows passed in.
+    """
+    outlier = is_outlier(df, reference_rpm(df, df))
+    print(f"Dropped {int(outlier.sum())} target outliers from {len(df):,} training rows")
+    return df[~outlier].copy()
 
 
 def main_split(raw: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:

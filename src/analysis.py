@@ -15,12 +15,19 @@ import pandas as pd
 
 from src.baseline import baseline_reference, build_rpm_lookups
 from src.config import (
+    DIST_LABELS,
     FIGURES_DIR,
     FOLDS,
     RESULTS_DIR,
     ROLLING_FOLDS_FILE,
 )
-from src.data import clean, drop_target_outliers, load_train, load_validation
+from src.data import (
+    clean,
+    distance_band,
+    drop_target_outliers,
+    load_train,
+    load_validation,
+)
 from src.train import (
     FINAL_MODEL,
     LGBM_PARAMS,
@@ -36,8 +43,6 @@ NEW_CITY_SEEDS = [42, 123, 456]
 QUANTILES = (0.10, 0.90)
 WORST_LANE_MIN_LOADS = 5  # fewer clean loads than this and a lane's MAE is mostly luck
 
-DIST_BINS = [0, 300, 700, 1500, np.inf]
-DIST_LABELS = ["<300", "300-700", "700-1500", "1500+"]
 
 # Chart colours: fixed categorical order, recessive greys for text and grid
 BLUE, ORANGE, AQUA = "#257de0", "#f47230", "#00b894"
@@ -100,7 +105,7 @@ def error_analysis(val, pred, outlier, seen, train) -> dict:
     err = (v["posted_rate"] - pred[ok]).abs()
     return {
         "equipment": clean_mae_by(err, v["equipment"]),
-        "distance_band": clean_mae_by(err, pd.cut(v["distance"], DIST_BINS, labels=DIST_LABELS)),
+        "distance_band": clean_mae_by(err, distance_band(v)),
         "seen_lane": clean_mae_by(err, seen[ok].map({True: "seen", False: "unseen"})),
         "worst_lanes": worst_lanes(v, err, train),
         "week": clean_mae_by(err, v["date"].dt.isocalendar().week.rename("iso_week")),
@@ -201,7 +206,7 @@ def plot_rolling_folds(folds: pd.DataFrame) -> None:
 
 def plot_distance_bands(val, pred, base, outlier) -> None:
     ok = ~outlier
-    bands = pd.cut(val["distance"], DIST_BINS, labels=DIST_LABELS)[ok]
+    bands = distance_band(val)[ok]
     actual = val["posted_rate"][ok]
     fig, ax = plt.subplots(figsize=(6.5, 3.6))
     x, width = np.arange(len(DIST_LABELS)), 0.38

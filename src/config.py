@@ -37,14 +37,18 @@ FOLDS = [
     ("Oct", "2025-08-31", "2025-09-01", "2025-10-01", "2025-10-31"),
 ]
 
-# Last day of the full training file; the final model is fit up to here.
-FULL_TRAIN_END = "2025-10-31"
-
-# Rates outside [LOW, HIGH] x their lane+equipment median are treated as
+# Rates outside [LOW, HIGH] x their typical rate per mile are treated as
 # data-entry errors (e.g. $14/mile on a 315-mile lane). Dropped from training
 # only; kept in evaluation so the error metrics stay honest.
 OUTLIER_HIGH = 2.0
 OUTLIER_LOW = 0.5
+
+# A median of one or two loads can't tell which load is wrong, so lanes with
+# fewer loads than this are compared with similar loads instead (same
+# equipment and distance band). Short hauls cost more per mile, hence the bands.
+MIN_LANE_LOADS = 3
+DIST_BINS = [0, 300, 700, 1500, float("inf")]
+DIST_LABELS = ["<300", "300-700", "700-1500", "1500+"]
 
 # Road distance more than 1.6x the straight-line distance gets flagged.
 DIST_RATIO_THRESHOLD = 1.6

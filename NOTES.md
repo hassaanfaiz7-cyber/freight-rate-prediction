@@ -499,3 +499,72 @@ No feature uses a price from the evaluation period. Outlier rows are flagged in 
 
 ### Other decisions
 - reportlab install failed twice (PyPI read timeout, slow connection). The report PDFs will be built with matplotlib's PdfPages instead (no extra dependency).
+
+---
+
+## Step 5 fix found during step 6: outlier rule failed on tiny lanes
+
+The first final run predicted up to $16,102 for one load ($8-10/mile on some lanes). Cause: lanes with only 1-2 training loads. With two loads, the "lane median" is their average, so a $6.55/mile error next to a $2.25 load is only 1.5x the median and survives the 2x rule. 33 lane groups had a median above $4/mile, all with 1-2 loads. The trees then memorised those prices for those exact coordinates.
+
+**Fix (`data.reference_rpm`)**: keep the same [0.5x, 2x] rule but change the reference price. Lanes with >= 3 loads (MIN_LANE_LOADS) use the lane median as before. Smaller lanes use the median of the same equipment and distance band (short hauls cost more per mile, so the band matters). The same function flags evaluation rows (with training rows as the reference), so training cleaning and evaluation flagging can't disagree. Effect: 677 training rows dropped from Jan-Oct (was 629); 533 from Jan-Aug (was 486). Sep-Oct flagged rows: 144 (1.5%), was 167. Max prediction now $7,037, in line with the longest Reefer hauls.
+
+All step 5 numbers were re-run after this fix. **These supersede the "Step 5 revised" tables above:**
+
+Main split (train Jan-Aug, validate Sep-Oct; 9,523 rows, 144 outliers, 588 on unseen lanes):
+
+| Model | MAE all | RMSE all | MAPE all | MAE clean | RMSE clean | MAPE clean | seen (clean) | unseen (clean) | bias (clean) |
+|---|---|---|---|---|---|---|---|---|---|
+| Baseline | $144 | $643 | 6.2% | $88 | $134 | 3.7% | $82 | $183 | -$12 |
+| LGBM + quote_signal | $110 | $635 | 4.7% | $54 | $82 | 2.2% | $53 | $63 | -$44 |
+| LGBM unweighted | $149 | $644 | 6.6% | $93 | $123 | 4.2% | $93 | $93 | -$85 |
+| LGBM log-rate target | $157 | $649 | 6.5% | $102 | $139 | 4.1% | $102 | $99 | -$99 |
+| **LGBM final** | **$142** | **$642** | **6.3%** | **$86** | **$116** | **3.9%** | **$86** | **$91** | **-$75** |
+
+Rolling folds, clean MAE: Baseline 105/92/89/83 (avg $92); LGBM+qs 35/**114**/48/55 ($63); unweighted 51/63/99/68 ($70); **final 50/63/92/61 ($67)**.
+Rolling folds, all-rows MAE: Baseline avg $146; +qs $117 (Aug $163 vs baseline $141); unweighted $124; **final $120** (Aug $113).
+Final model best iterations: 1093, 652, 68, 58 -> **468 trees** for the final model.
+Feature importance (gain): lane_rpm_enc 41%, straight_line_dist 23%, distance 18%, log_distance 5.4%, market_index 4.3%, weight 3.2%, equipment 3.0%, day_of_week ~0%.
+
+quote_signal regime (corr with lane median RPM, cleaner reference now): Jan +0.95, Feb +0.96, Mar +0.96, Apr -0.96, May -0.96, Jun +0.96, Jul -0.96, **Aug -0.03**, Sep +0.97, Oct -0.96, **Nov +0.00, Dec -0.02**. Even starker than before.
+
+Error analysis (clean, Sep-Oct): Dry Van $74 / Flatbed $101 / Reefer $103. Distance <300 $29, 300-700 $51, 700-1500 $80, 1500+ $144. Seen $86 (8,801) vs unseen $92 (578). Weeks: 36 $61, 37 $75, 38 $99, 39 $121, 40 $91, 41-44 $79-86. Worst lanes still all long-haul Dry Van with 4-17 training loads (Montgomery->Phoenix $241).
+
+New-city test (mean of 3 seeds, ~2,425 new-city loads): LGBM $89 vs baseline $178 on new-city loads; $86 vs $89 on the rest.
+
+P10-P90: coverage 54.7% all / 55.6% clean; 44% above P90, 1% below P10; average width $203.
+
+---
+
+## Step 6: final predictions (src/predict.py)
+
+### 6a. Final model
+- Fit on all Jan-Oct rows after outlier removal (47,323 rows), recency-weighted, no quote_signal, rate-per-mile target.
+- **468 trees** = mean best iteration over the 4 rolling folds (read from reports/results/rolling_folds.csv). No early stopping on anything after October.
+- Encodings fit on all Jan-Oct rows.
+- Note for review: the fold best iterations vary a lot (1093 to 58). The Sep and Oct folds stop very early because the early-stopping month itself has shifted prices. The mean is what the plan called for; I didn't tune this.
+
+### 6b. validation_predictions.csv
+Template read, predicted_rate mapped by load_id (row and column order kept), rounded to cents. 12,000 rows, all positive and finite (min $170.59, max $7,036.56).
+
+### 6c. december-chart-inputs.csv
+- The real file is `december-chart-inputs.csv` in the project root (the plan said data/december_chart_inputs.csv; that path doesn't exist here). Filled in place. Re-read as text so the six input columns are written back byte-for-byte; verified with a diff against the original.
+- lat/lon: looked up by city name from training (each city has exactly one coordinate pair).
+- market_index: each December date's mean over validation.csv loads.
+- Weight, dist_anomaly, day of week etc. come from the same clean() + build_features() path as training.
+
+### 6d. score.py
+`python score.py --predictions validation_predictions.csv --december-predictions december-chart-inputs.csv` passes: "Validated 12,000 final predictions. Validated 31 fixed December predictions." Chart at scorer_results/candidate_december.png. score.py and the template are unchanged.
+
+### 6e. December sanity check
+- Lexington->Fort Wayne Dry Van history (21 loads, 351-379 mi): $758-934 over Jan-Oct; monthly means Jan $781, May $916 (peak market), Sep $778, Oct $834.
+- December predictions: $817-842, mean $831. Weekday means: Thu $842, Fri $839, Wed $837, Tue $830, Mon $826, Sat $825, Sun $818. corr(daily market_index, prediction) = 0.94.
+- **Plain-language explanation**: The December quote for this 360-mile Dry Van load moves in a weekly cycle between about $817 and $842. The movement comes from the market index: in the Nov-Dec data the index peaks every Thursday and dips every Sunday, so quotes are highest mid-to-late week and lowest on weekends. Day of week on its own adds almost nothing to the model; the weekly shape belongs to the market. The level, about $831, sits inside the lane's recent history ($778-865 in Sep-Oct). The market is much softer than in spring (index ~0.93 vs 1.30 in May), but from August to October prices held near normal despite a soft index, and the recency-weighted model follows that recent behaviour rather than January's.
+- Nothing looked wrong: no spikes, not flat, plausible level. One thing a reviewer may ask about: Christmas Day (a Thursday) gets one of the highest quotes, purely because its market_index is high (1.045). The model has no holiday knowledge.
+- Chart: reports/figures/december_vs_history.png.
+
+### 6f. Validation sanity check
+- $/mile quantiles: predicted P1/P25/P50/P75/P99 = 1.75/2.00/2.14/2.32/2.95 vs training 1.72/1.99/2.15/2.34/2.99. Rate quantiles match within ~1% except P99 (+0.6%).
+- Median $/mile by equipment identical to training (Dry Van 2.04 vs 2.05, Flatbed 2.21 vs 2.22, Reefer 2.31 vs 2.31).
+- New-city loads (1,447): median predicted $2.17/mile vs $2.14 for the rest, so they look normal, not defaulting to a flat value.
+- Highest $/mile predictions are short Texas Reefer hauls (~$3.3/mile, 70-116 mi), consistent with short hauls costing more per mile. No negatives.
+- Chart: reports/figures/predictions_vs_training.png.

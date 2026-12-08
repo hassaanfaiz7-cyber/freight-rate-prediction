@@ -11,8 +11,7 @@ Usage (from project root):
 import numpy as np
 import pandas as pd
 
-from src.config import OUTLIER_HIGH, OUTLIER_LOW
-from src.data import clean, load_train, main_split
+from src.data import clean, is_outlier, load_train, main_split, reference_rpm
 
 
 def compute_metrics(actual: pd.Series, predicted: pd.Series) -> dict:
@@ -51,22 +50,15 @@ def predict_baseline(
     )
 
 
-def flag_outliers(actual: pd.Series, baseline_pred: pd.Series) -> pd.Series:
-    """Flag evaluation rows priced outside [0.5, 2] x the training lane median.
-
-    The baseline prediction is the training lane median rate, so this is the
-    same rule used to drop training outliers. Every model is scored on the
-    same flagged rows.
-    """
-    ratio = actual / baseline_pred
-    return (ratio < OUTLIER_LOW) | (ratio > OUTLIER_HIGH)
-
-
 def baseline_reference(train: pd.DataFrame, evaluation: pd.DataFrame):
-    """Return (baseline prediction, seen mask, outlier mask) for evaluation rows."""
+    """Return (baseline prediction, seen mask, outlier mask) for evaluation rows.
+
+    Outliers are flagged with the same rule used to clean training rows, using
+    training rows as the reference, so every model is scored on the same rows.
+    """
     lane_rpm, equip_rpm = build_rpm_lookups(train)
     pred, seen = predict_baseline(evaluation, lane_rpm, equip_rpm)
-    return pred, seen, flag_outliers(evaluation["posted_rate"], pred)
+    return pred, seen, is_outlier(evaluation, reference_rpm(train, evaluation))
 
 
 def evaluate(actual, predicted, outlier, seen) -> dict:
