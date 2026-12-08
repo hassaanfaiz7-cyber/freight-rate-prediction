@@ -621,3 +621,32 @@ Notes for honesty:
 - December: **$835-860, mean $849**. Weekday means: Thu $860, Fri $857, Wed $855, Tue $848, Mon $843, Sat $843, Sun $835. corr(market_index, prediction) = 0.94. The lane's October mean was $834 (3 loads: $841, $796, $865), so December sits ~2% above October, in line with the level correction, and well inside the year's $758-934 range.
 - **Updated plain-language explanation (6e)**: The December quote for this 360-mile Dry Van load moves in a weekly cycle between about $835 and $860. The movement comes from the market index: in the Nov-Dec data the index peaks every Thursday and dips every Sunday, so quotes are highest mid-to-late week and lowest on weekends. Day of week on its own adds almost nothing to the model; the weekly shape belongs to the market. The level, about $849, is close to the lane's October average ($834) and inside its range for the year. The market is much softer than in spring (index ~0.93 vs 1.30 in May), but from August to October prices held near normal despite a soft index, and the model follows that recent behaviour, plus a 2% correction for the upward price drift it measured on October.
 - score.py passes.
+
+---
+
+## Step 7: deliverables
+
+### 7a. README.md
+Replaced the starter readme.md (renamed to README.md), keeping its task description in a "Task" section with the real hyphenated file paths. Includes results tables, repo structure, cmd and bash run instructions, and a table mapping every report number to the script and CSV that produces it.
+
+### 7b. requirements.txt
+Pinned to installed versions of what is actually imported: lightgbm 4.7.0, matplotlib 3.11.2, numpy 2.4.4, pandas 3.1.2. Removed scikit-learn (never imported).
+
+### 7c. Report
+- reports/report.md is the source; reports/report.pdf (6 pages) is rendered from it by `python -m src.report_pdf`.
+- reportlab couldn't be installed (PyPI timed out twice), so src/report_pdf.py renders a small Markdown subset (headings, paragraphs with bold, bullets, tables, images, page breaks) with matplotlib's PDF backend. Text widths are measured at 720 dpi so word spacing is exact in the PDF.
+- Numbers in the report come from the scripts' printed output and reports/results/*.csv. Two analyses that started in scratch scripts (monthly price level, weekly bias) were moved into analysis.py first, so the report only quotes reproducible numbers. The market-deviation feature experiment appears only here in NOTES, not in the report, because it isn't in the repo.
+
+### 7d. Loom prep
+reports/loom_prep.md -> reports/loom_prep.pdf (4 pages): timed 2:45 script (~430 words), cheat card, 15 interview Q&As, glossary. **Gitignored** (reports/loom_prep.*): it's personal interview prep and the repo is public.
+
+### 7e. Refactor pass and clean run
+- predict.py: the outlier drop on the full data happened twice (once in main, once in fit_final_model); now done once and passed in.
+- analysis.py: docstring corrected (the regime and price-level tables use all Jan-Oct rows, not the main split).
+- README: removed a stale mention of plot sampling.
+- ruff (E, F, W, B, I; line length 100): all checks pass, all files formatted.
+- Clean-state run: deleted reports/results, reports/figures, scorer_results, caches, validation_predictions.csv and the PDFs; restored december-chart-inputs.csv to its original empty predictions; ran every script in README order (3 min 9 s). All regenerated CSVs, figures and both prediction files are **byte-identical** to the committed versions, so results are reproducible. score.py passes.
+
+### 7f. Public-repo check
+- Searched all tracked and to-be-tracked text files, and the full git history, for personal Windows paths, AppData, the user's name and email, and key/token patterns. Nothing found (only a variable called `token` in report_pdf.py).
+- .gitignore excludes CLAUDE.md, the assessment PDF (*.pdf except reports/report.pdf), caches, .claude/, MORNING_SUMMARY.md, reports/loom_prep.* and scorer_results/.
