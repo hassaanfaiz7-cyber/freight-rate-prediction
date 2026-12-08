@@ -32,8 +32,8 @@ CHART_LANE = ("Lexington->Fort Wayne", "Dry Van")
 LAST_MONTH_START = "2025-10-01"
 
 
-def fit_final_model(train_raw: pd.DataFrame, trees: int) -> dict:
-    """Fit on all Jan-Oct rows; measure the level correction on October.
+def fit_final_model(train_raw: pd.DataFrame, train: pd.DataFrame, trees: int) -> dict:
+    """Fit on all clean Jan-Oct rows; measure the level correction on October.
 
     The correction comes from a model trained on Jan-Sep predicting October,
     the same "train on the past, check on the latest month" step the rolling
@@ -43,8 +43,7 @@ def fit_final_model(train_raw: pd.DataFrame, trees: int) -> dict:
     history = drop_target_outliers(train_raw[~october])
     checker = with_level_fix(fit_lgbm(history, num_rounds=trees), train_raw[october], history)
     print(f"Level correction measured on October: {checker['level']:.4f}")
-    fit = fit_lgbm(drop_target_outliers(train_raw), num_rounds=trees)
-    return {**fit, "level": checker["level"]}
+    return {**fit_lgbm(train, num_rounds=trees), "level": checker["level"]}
 
 
 def final_tree_count() -> int:
@@ -230,7 +229,7 @@ def main() -> None:
 
     trees = final_tree_count()
     print(f"Fitting final model on {len(train):,} Jan-Oct rows with {trees} trees")
-    fit = fit_final_model(train_raw, trees)
+    fit = fit_final_model(train_raw, train, trees)
 
     pred = write_validation_predictions(fit, val)
     dec = write_december(fit, train_raw, val_raw)

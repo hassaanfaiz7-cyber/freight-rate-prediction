@@ -1,7 +1,9 @@
 """Error analysis, quote_signal regime check, new-city test and price ranges.
 
-All numbers are for the final model on the main split (train Jan-Aug,
-validate Sep-Oct). Tables go to reports/results/, charts to reports/figures/.
+Error breakdowns, the new-city test and price ranges use the final model on
+the main split (train Jan-Aug, validate Sep-Oct); the quote_signal and price
+level tables use all Jan-Oct rows. Tables go to reports/results/, charts to
+reports/figures/.
 Run src.train first: the fold chart reads its output.
 
 Usage (from project root):
@@ -43,7 +45,6 @@ NEW_CITY_COUNT = 8  # Nov-Dec has 8 cities never seen in training
 NEW_CITY_SEEDS = [42, 123, 456]
 QUANTILES = (0.10, 0.90)
 WORST_LANE_MIN_LOADS = 5  # fewer clean loads than this and a lane's MAE is mostly luck
-
 
 # Chart colours: fixed categorical order, recessive greys for text and grid
 BLUE, ORANGE, AQUA = "#257de0", "#f47230", "#00b894"

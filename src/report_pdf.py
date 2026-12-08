@@ -32,14 +32,19 @@ LEADING = 1.38  # line height as a multiple of font size
 HEADING_SIZES = {1: 17, 2: 12.5, 3: 10.5}
 TABLE_SIZE = 8.0
 MIN_TABLE_SIZE = 6.0
+KEEP_WITH_NEXT = 90  # points of room a heading needs below it, so it never ends a page
 TEXT, MUTED, RULE, ACCENT = "#191919", "#666666", "#d0d0d0", "#1f5fa8"
 
-MEASURE = RendererAgg(10, 10, 72)  # at 72 dpi, text extents come out in points
+# Measured at 720 dpi and divided by 10: Agg rounds extents to whole pixels,
+# which at 72 dpi would add up to a point of false width per word.
+MEASURE_DPI = 720
+MEASURE = RendererAgg(10, 10, MEASURE_DPI)
 
 
 def text_width(text: str, size: float, bold: bool = False) -> float:
+    """Rendered width of text in points."""
     prop = FontProperties(size=size, weight="bold" if bold else "normal")
-    return MEASURE.get_text_width_height_descent(text, prop, ismath=False)[0]
+    return MEASURE.get_text_width_height_descent(text, prop, ismath=False)[0] * 72 / MEASURE_DPI
 
 
 def plain(text: str) -> str:
@@ -47,11 +52,23 @@ def plain(text: str) -> str:
     return text.replace("$", r"\$")
 
 
-def styled_words(text: str) -> list[tuple[str, bool]]:
-    """Split text into (word, is_bold) pairs, honouring **bold** spans."""
-    words = []
-    for i, part in enumerate(re.split(r"\*\*", text.replace("`", ""))):
-        words += [(w, i % 2 == 1) for w in part.split()]
+def styled_words(text: str) -> list[list[tuple[str, bool]]]:
+    """Split text into words, each a list of (segment, is_bold) pieces.
+
+    A word can mix styles, e.g. "**data**:" keeps the colon attached.
+    Single * (italics) and backticks are dropped; the PDF has no italics.
+    """
+    words, bold = [], False
+    for token in text.replace("`", "").split():
+        segments = []
+        for i, piece in enumerate(token.split("**")):
+            if i > 0:
+                bold = not bold
+            piece = piece.replace("*", "")
+            if piece:
+                segments.append((piece, bold))
+        if segments:
+            words.append(segments)
     return words
 
 
@@ -86,30 +103,32 @@ class Page:
 
 def draw_words(page: Page, words, x0: float, width: float, size: float) -> None:
     """Greedy word wrap with mixed bold, one line at a time."""
-    space = text_width(" ", size)
-    line, line_w = [], 0.0
-    lines = []
-    for word, bold in words:
-        w = text_width(word, size, bold)
+    # a lone space measures as almost nothing, so take it from between two letters
+    space = text_width("a a", size) - text_width("aa", size)
+    lines, line, line_w = [], [], 0.0
+    for word in words:
+        w = sum(text_width(text, size, bold) for text, bold in word)
         if line and line_w + space + w > width:
             lines.append(line)
             line, line_w = [], 0.0
-        line.append((word, bold, w))
-        line_w += w + (space if len(line) > 1 else 0)
+        line_w += w + (space if line else 0)
+        line.append(word)
     if line:
         lines.append(line)
     for line in lines:
         page.need(size * LEADING)
         page.y -= size * LEADING
         x = x0
-        for word, bold, w in line:
-            page.text(x, page.y, word, fontsize=size, fontweight="bold" if bold else "normal")
-            x += w + space
+        for word in line:
+            for text, bold in word:
+                page.text(x, page.y, text, fontsize=size, fontweight="bold" if bold else "normal")
+                x += text_width(text, size, bold)
+            x += space
 
 
 def draw_heading(page: Page, level: int, text: str) -> None:
     size = HEADING_SIZES[level]
-    page.need(size * 3.2)
+    page.need(size * 3.2 + KEEP_WITH_NEXT)
     page.y -= size * (1.0 if page.y > PAGE_H - MARGIN - 1 else 1.6)
     colour = ACCENT if level < 3 else TEXT
     page.text(MARGIN, page.y, text, fontsize=size, fontweight="bold", color=colour)
@@ -118,7 +137,7 @@ def draw_heading(page: Page, level: int, text: str) -> None:
 
 def draw_table(page: Page, rows: list[list[str]]) -> None:
     """Simple grid: bold header, thin rules; font shrinks until the table fits."""
-    cells = [[c.strip().replace("**", "").replace("`", "") for c in row] for row in rows]
+    cells = [[re.sub(r"[*`]", "", c).strip() for c in row] for row in rows]
     size = TABLE_SIZE
     while True:
         widths = [
@@ -200,6 +219,8 @@ def render(markdown: str, out_path) -> int:
                 page.text(MARGIN + 4, page.y - BODY_SIZE * LEADING, "•", fontsize=BODY_SIZE)
                 draw_words(page, styled_words(line[2:]), MARGIN + 16, TEXT_W - 16, BODY_SIZE)
             elif line:
+                if lines[i - 1].startswith("- "):
+                    page.y -= BODY_SIZE * 0.6
                 paragraph = [line]
                 while (
                     i + 1 < len(lines)
