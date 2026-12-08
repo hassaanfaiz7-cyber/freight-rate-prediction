@@ -1,407 +1,290 @@
-"""Analysis: error breakdown, new-city simulation, quantile ranges.
+"""Error analysis, quote_signal regime check, new-city test and price ranges.
+
+All numbers are for the final model on the main split (train Jan-Aug,
+validate Sep-Oct). Tables go to reports/results/, charts to reports/figures/.
+Run src.train first: the fold chart reads its output.
 
 Usage (from project root):
     python -m src.analysis
 """
 
-from pathlib import Path
-
 import matplotlib
-matplotlib.use("Agg")  # headless rendering — must precede pyplot import
-import matplotlib.pyplot as plt  # noqa: E402
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from src.baseline import (
-    build_rpm_lookups,
-    compute_metrics,
-    flag_val_outliers,
-    predict_baseline,
-)
+from src.baseline import baseline_reference, build_rpm_lookups
 from src.config import (
-    LGBM_EARLY_STOP_START,
-    LGBM_TRAIN_END,
-    SEED,
-    TRAIN_END,
-    VAL_START,
+    FIGURES_DIR,
+    FOLDS,
+    RESULTS_DIR,
+    ROLLING_FOLDS_FILE,
 )
-from src.data import apply_base_cleaning, drop_target_outliers, load_train
-from src.features import build_features, compute_target_encodings
-from src.train import LGBM_PARAMS, get_target, predict_rate, train_lgbm
+from src.data import clean, drop_target_outliers, load_train, load_validation
+from src.train import (
+    FINAL_MODEL,
+    LGBM_PARAMS,
+    fit_lgbm,
+    main_split_parts,
+    predict_lgbm,
+)
 
-FIGURES_DIR = Path("reports") / "figures"
+matplotlib.use("Agg")  # render straight to files; no display needed
 
-NEW_CITY_COUNT = 8        # matches the 8 unseen cities in Nov-Dec
+NEW_CITY_COUNT = 8  # Nov-Dec has 8 cities never seen in training
 NEW_CITY_SEEDS = [42, 123, 456]
+QUANTILES = (0.10, 0.90)
+WORST_LANE_MIN_LOADS = 5  # fewer clean loads than this and a lane's MAE is mostly luck
 
-QUANTILE_LOW  = 0.10
-QUANTILE_HIGH = 0.90
+DIST_BINS = [0, 300, 700, 1500, np.inf]
+DIST_LABELS = ["<300", "300-700", "700-1500", "1500+"]
 
-DIST_BINS   = [0, 300, 700, 1500, float("inf")]
-DIST_LABELS = ["<300 mi", "300-700 mi", "700-1500 mi", "1500+ mi"]
-
-
-# ── small helpers ─────────────────────────────────────────────────────────────
-
-
-def _mae(a: pd.Series, p: pd.Series) -> float:
-    return float((a - p).abs().mean())
+# Chart colours: fixed categorical order, recessive greys for text and grid
+BLUE, ORANGE, AQUA = "#257de0", "#f47230", "#00b894"
+TEXT, MUTED, GRID = "#191919", "#666666", "#e3e3e3"
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 
-def group_mae_table(
-    actual: pd.Series,
-    preds: pd.Series,
-    outlier: pd.Series,
-    groups: pd.Series,
-    sort: bool = True,
-) -> pd.DataFrame:
-    """Return clean MAE grouped by an arbitrary label series."""
-    df = pd.DataFrame({"actual": actual, "pred": preds, "outlier": outlier, "group": groups})
-    clean = df[~df["outlier"]]
-    rows = []
-    for grp, sub in clean.groupby("group", observed=True):
-        rows.append({"group": str(grp), "n_clean": len(sub),
-                     "MAE_clean": _mae(sub["actual"], sub["pred"])})
-    result = pd.DataFrame(rows)
-    if sort:
-        result = result.sort_values("MAE_clean", ascending=False)
-    return result.reset_index(drop=True)
+def style_axis(ax) -> None:
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.spines[["left", "bottom"]].set_color(MUTED)
+    ax.tick_params(colors=MUTED)
+    ax.grid(axis="y", color=GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
 
 
-# ── analysis functions ────────────────────────────────────────────────────────
+def quote_signal_regimes(raw: pd.DataFrame, nov_dec: pd.DataFrame) -> pd.DataFrame:
+    """Monthly correlation between quote_signal and the lane's typical price.
 
-
-def worst_lanes(
-    val: pd.DataFrame,
-    preds: pd.Series,
-    train: pd.DataFrame,
-    outlier: pd.Series,
-    n: int = 10,
-) -> pd.DataFrame:
-    """Return the n lanes with highest clean MAE, with load counts and reason."""
-    clean_mask = ~outlier
-    df = val[clean_mask].copy()
-    df["abs_err"] = (df["posted_rate"] - preds[clean_mask]).abs()
-
-    train_counts = train.groupby(["lane", "equipment"]).size().rename("n_train")
-    seen_set = set(zip(train["lane"], train["equipment"]))
-
-    lane_stats = (
-        df.groupby(["lane", "equipment"])
-        .agg(n_val=("posted_rate", "count"), mean_distance=("distance", "mean"),
-             MAE_clean=("abs_err", "mean"))
-        .reset_index()
-        .sort_values("MAE_clean", ascending=False)
-        .head(n)
-    )
-    lane_stats = lane_stats.merge(train_counts.reset_index(), on=["lane", "equipment"], how="left")
-    lane_stats["n_train"] = lane_stats["n_train"].fillna(0).astype(int)
-
-    def reason(row):
-        if (row["lane"], row["equipment"]) not in seen_set:
-            return "unseen lane — no historical median"
-        if row["n_train"] < 5:
-            return f"sparse ({row['n_train']} training loads)"
-        if row["mean_distance"] < 200:
-            return "short haul — high relative rate volatility"
-        if row["mean_distance"] > 1500:
-            return "long haul — few comparables"
-        return "established lane with high intrinsic rate variance"
-
-    lane_stats["reason"] = lane_stats.apply(reason, axis=1)
-    return lane_stats
-
-
-def new_city_simulation(raw: pd.DataFrame) -> pd.DataFrame:
-    """Simulate 8 new training cities removed, 3 seeds, evaluate on Sep-Oct.
-
-    Returns per-seed MAE for LGBM and baseline on 'new city' val rows vs the rest.
-    This replicates the expected model behaviour on the 8 unseen cities in Nov-Dec.
+    Using the lane median RPM (from Jan-Oct training) as the price reference
+    lets the same test run on Nov-Dec, which has no prices.
     """
-    train_base = raw[raw["date"] <= TRAIN_END].copy()
-    train_full = drop_target_outliers(train_base)
-    val        = raw[raw["date"] >= VAL_START].copy()
+    train = drop_target_outliers(raw)
+    lane_rpm, _ = build_rpm_lookups(train)
+    rows = pd.concat([raw, nov_dec])
+    keys = pd.MultiIndex.from_arrays([rows["lane"], rows["equipment"]])
+    rows = rows.assign(lane_rpm=lane_rpm.reindex(keys).to_numpy()).dropna(subset=["lane_rpm"])
+    table = rows.groupby(rows["date"].dt.month).apply(
+        lambda g: pd.Series({"n": len(g), "corr": g["quote_signal"].corr(g["lane_rpm"])}),
+        include_groups=False,
+    )
+    table.index = [MONTHS[m - 1] for m in table.index]
+    table["regime"] = np.select(
+        [table["corr"] > 0.3, table["corr"] < -0.3], ["copies price", "inverted"], "unrelated"
+    )
+    return table
 
-    all_cities = sorted(set(train_full["pickup"]) | set(train_full["delivery"]))
+
+def clean_mae_by(errors: pd.Series, groups: pd.Series) -> pd.DataFrame:
+    return errors.groupby(groups, observed=True).agg(n="count", MAE="mean").round(1)
+
+
+def worst_lanes(val, abs_err, train) -> pd.DataFrame:
+    """Lanes with the highest clean MAE, among lanes with enough loads to judge."""
+    train_loads = train.groupby(["lane", "equipment"]).size().rename("train_loads")
+    stats = (
+        abs_err.groupby([val["lane"], val["equipment"]])
+        .agg(val_loads="count", MAE="mean")
+        .join(train_loads)
+        .fillna({"train_loads": 0})
+    )
+    stats["distance"] = val.groupby(["lane", "equipment"])["distance"].mean()
+    stats = stats[stats["val_loads"] >= WORST_LANE_MIN_LOADS]
+    return stats.sort_values("MAE", ascending=False).head(10).round(1)
+
+
+def error_analysis(val, pred, outlier, seen, train) -> dict:
+    """Clean-row MAE broken down by equipment, distance, seen/unseen, lane, week."""
+    ok = ~outlier
+    v = val[ok]
+    err = (v["posted_rate"] - pred[ok]).abs()
+    return {
+        "equipment": clean_mae_by(err, v["equipment"]),
+        "distance_band": clean_mae_by(err, pd.cut(v["distance"], DIST_BINS, labels=DIST_LABELS)),
+        "seen_lane": clean_mae_by(err, seen[ok].map({True: "seen", False: "unseen"})),
+        "worst_lanes": worst_lanes(v, err, train),
+        "week": clean_mae_by(err, v["date"].dt.isocalendar().week.rename("iso_week")),
+    }
+
+
+def touches(df: pd.DataFrame, cities: set) -> pd.Series:
+    return df["pickup"].isin(cities) | df["delivery"].isin(cities)
+
+
+def new_city_test(raw: pd.DataFrame) -> pd.DataFrame:
+    """Hide 8 random cities from training and score Sep-Oct loads touching them.
+
+    Estimates the error on the ~12% of Nov-Dec loads that involve a city the
+    model has never seen. Repeated over 3 seeds because the result depends on
+    which cities are drawn.
+    """
+    grad, es, val = main_split_parts(raw)
+    cities = sorted(set(grad["pickup"]) | set(grad["delivery"]))
     rows = []
-
     for seed in NEW_CITY_SEEDS:
-        rng     = np.random.RandomState(seed)
-        removed = set(rng.choice(all_cities, size=NEW_CITY_COUNT, replace=False))
+        hidden = set(np.random.default_rng(seed).choice(cities, NEW_CITY_COUNT, replace=False))
 
-        mask_tr  = train_full["pickup"].isin(removed) | train_full["delivery"].isin(removed)
-        mask_val = val["pickup"].isin(removed)         | val["delivery"].isin(removed)
-        train_red = train_full[~mask_tr].copy()
-
-        if mask_val.sum() == 0:
-            continue
-
-        val_new  = val[mask_val]
-        val_rest = val[~mask_val]
-
-        enc     = compute_target_encodings(train_red)
-        lgbm_tr = train_red[train_red["date"] <= LGBM_TRAIN_END]
-        lgbm_es = train_red[train_red["date"] >= LGBM_EARLY_STOP_START]
-
-        X_tr = build_features(lgbm_tr, enc, with_quote_signal=False)
-        X_es = build_features(lgbm_es, enc, with_quote_signal=False)
-        model = train_lgbm(X_tr, get_target(lgbm_tr, "rpm"),
-                           X_es, get_target(lgbm_es, "rpm"), verbose=False)
-
-        X_new  = build_features(val_new,  enc, with_quote_signal=False)
-        X_rest = build_features(val_rest, enc, with_quote_signal=False)
-        lgbm_new_p  = predict_rate(model, X_new,  val_new["distance"],  "rpm")
-        lgbm_rest_p = predict_rate(model, X_rest, val_rest["distance"], "rpm")
-
-        lr, er = build_rpm_lookups(train_red)
-        base_new_p,  _ = predict_baseline(val_new,  lr, er)
-        base_rest_p, _ = predict_baseline(val_rest, lr, er)
-
-        out_new  = flag_val_outliers(val_new["posted_rate"],  base_new_p)
-        out_rest = flag_val_outliers(val_rest["posted_rate"], base_rest_p)
-        c_new, c_rest = ~out_new, ~out_rest
-
-        rows.append({
-            "seed":        seed,
-            "n_new_clean": int(c_new.sum()),
-            "lgbm_new":    _mae(val_new.loc[c_new,   "posted_rate"], lgbm_new_p[c_new]),
-            "base_new":    _mae(val_new.loc[c_new,   "posted_rate"], base_new_p[c_new]),
-            "lgbm_rest":   _mae(val_rest.loc[c_rest, "posted_rate"], lgbm_rest_p[c_rest]),
-            "base_rest":   _mae(val_rest.loc[c_rest, "posted_rate"], base_rest_p[c_rest]),
-        })
-
-    return pd.DataFrame(rows)
+        g, e = grad[~touches(grad, hidden)], es[~touches(es, hidden)]
+        pred = predict_lgbm(fit_lgbm(g, e), val)
+        base, _, outlier = baseline_reference(pd.concat([g, e]), val)
+        new = touches(val, hidden) & ~outlier
+        rest = ~touches(val, hidden) & ~outlier
+        actual = val["posted_rate"]
+        rows.append(
+            {
+                "seed": seed,
+                "new_city_loads": int(new.sum()),
+                "lgbm_new": (actual - pred)[new].abs().mean(),
+                "baseline_new": (actual - base)[new].abs().mean(),
+                "lgbm_rest": (actual - pred)[rest].abs().mean(),
+                "baseline_rest": (actual - base)[rest].abs().mean(),
+            }
+        )
+    table = pd.DataFrame(rows).set_index("seed")
+    table.loc["mean"] = table.mean()
+    return table.round(1)
 
 
-def train_quantile(
-    X_train: pd.DataFrame,
-    y_train: pd.Series,
-    X_es: pd.DataFrame,
-    y_es: pd.Series,
-    alpha: float,
-):
-    """Train a LightGBM quantile model at the given alpha level."""
-    params = {**LGBM_PARAMS, "objective": "quantile", "metric": "quantile", "alpha": alpha}
-    return train_lgbm(X_train, y_train, X_es, y_es, params=params, verbose=False)
+def price_ranges(raw: pd.DataFrame) -> pd.DataFrame:
+    """P10/P90 quantile models: how often the actual rate lands inside the range."""
+    grad, es, val = main_split_parts(raw)
+    low, high = (
+        predict_lgbm(
+            fit_lgbm(
+                grad,
+                es,
+                params={**LGBM_PARAMS, "objective": "quantile", "metric": "quantile", "alpha": q},
+            ),
+            val,
+        )
+        for q in QUANTILES
+    )
+    lower, upper = np.minimum(low, high), np.maximum(low, high)
+    _, _, outlier = baseline_reference(pd.concat([grad, es]), val)
+    actual = val["posted_rate"]
+    rows = {}
+    for name, mask in [("all rows", actual.notna()), ("clean rows", ~outlier)]:
+        a, lo, hi = actual[mask], lower[mask], upper[mask]
+        rows[name] = {
+            "coverage_pct": ((a >= lo) & (a <= hi)).mean() * 100,
+            "below_p10_pct": (a < lo).mean() * 100,
+            "above_p90_pct": (a > hi).mean() * 100,
+            "avg_width": (hi - lo).mean(),
+        }
+    return pd.DataFrame(rows).T.round(1)
 
 
-def make_figures(
-    val: pd.DataFrame,
-    preds: pd.Series,
-    baseline_preds: pd.Series,
-    outlier: pd.Series,
-    seen: pd.Series,
-) -> None:
-    """Save 3 analysis charts to reports/figures/."""
-    FIGURES_DIR.mkdir(parents=True, exist_ok=True)
-    clean = ~outlier
-
-    # ── Chart 1: MAE by distance band ────────────────────────────────────────
-    dist_group = pd.cut(val["distance"], bins=DIST_BINS, labels=DIST_LABELS, right=True)
-    lgbm_tbl = group_mae_table(val["posted_rate"], preds,          outlier, dist_group, sort=False)
-    base_tbl  = group_mae_table(val["posted_rate"], baseline_preds, outlier, dist_group, sort=False)
-
-    fig, ax = plt.subplots(figsize=(7, 4))
-    x, w = np.arange(len(DIST_LABELS)), 0.35
-    b1 = ax.bar(x - w / 2, lgbm_tbl["MAE_clean"], w, label="LGBM no-qs", color="#2271B3")
-    b2 = ax.bar(x + w / 2, base_tbl["MAE_clean"],  w, label="Baseline",   color="#B39022")
-    ax.set_xticks(x)
-    ax.set_xticklabels(DIST_LABELS)
-    ax.set_xlabel("Distance band")
-    ax.set_ylabel("Clean MAE ($)")
-    ax.set_title("Error by distance band — Sep-Oct validation")
-    ax.legend()
-    for bar in list(b1) + list(b2):
-        h = bar.get_height()
-        ax.text(bar.get_x() + bar.get_width() / 2, h + 1, f"${h:.0f}",
-                ha="center", va="bottom", fontsize=8)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
+def plot_rolling_folds(folds: pd.DataFrame) -> None:
+    order = [f[0] for f in FOLDS]
+    models = [("Baseline", ORANGE), (FINAL_MODEL, BLUE), ("LGBM + quote_signal", AQUA)]
+    fig, ax = plt.subplots(figsize=(7.5, 3.8))
+    x, width = np.arange(len(order)), 0.26
+    for i, (name, colour) in enumerate(models):
+        mae = folds[folds["model"] == name].set_index("fold").loc[order, "MAE_clean"]
+        bars = ax.bar(x + (i - 1) * width, mae, width * 0.92, color=colour, label=name)
+        ax.bar_label(bars, fmt="$%.0f", fontsize=7.5, color=TEXT, padding=2)
+    ax.set_xticks(x, [f"{m}\n(train on months before)" for m in order], fontsize=8.5)
+    ax.set_ylabel("Clean MAE ($)", color=TEXT)
+    ax.set_title(
+        "Rolling monthly folds: August is the Nov-Dec look-alike",
+        loc="left",
+        fontsize=11,
+        color=TEXT,
+    )
+    ax.legend(frameon=False, fontsize=8.5, ncol=3, loc="upper left")
+    ax.set_ylim(0, folds["MAE_clean"].max() * 1.25)
+    style_axis(ax)
     fig.tight_layout()
-    fig.savefig(FIGURES_DIR / "mae_by_distance_band.png", dpi=150)
+    fig.savefig(FIGURES_DIR / "rolling_folds.png", dpi=160)
     plt.close(fig)
-    print(f"  Saved {FIGURES_DIR / 'mae_by_distance_band.png'}")
 
-    # ── Chart 2: MAE by week ──────────────────────────────────────────────────
-    df_w = val[clean].copy()
-    df_w["pred"]     = preds[clean].values
-    df_w["base"]     = baseline_preds[clean].values
-    df_w["week"]     = df_w["date"].dt.isocalendar().week.astype(int)
-    df_w["err_lgbm"] = (df_w["posted_rate"] - df_w["pred"]).abs()
-    df_w["err_base"] = (df_w["posted_rate"] - df_w["base"]).abs()
-    weekly = df_w.groupby("week")[["err_lgbm", "err_base"]].mean().reset_index()
 
-    fig, ax = plt.subplots(figsize=(8, 4))
-    ax.plot(weekly["week"], weekly["err_lgbm"], marker="o", color="#2271B3", label="LGBM no-qs")
-    ax.plot(weekly["week"], weekly["err_base"],  marker="s", color="#B39022",
-            linestyle="--", label="Baseline")
-    ax.set_xlabel("ISO week (2025)"); ax.set_ylabel("Mean absolute error ($)")
-    ax.set_title("Weekly MAE trend — Sep-Oct validation")
-    ax.legend()
-    ax.spines["top"].set_visible(False); ax.spines["right"].set_visible(False)
+def plot_distance_bands(val, pred, base, outlier) -> None:
+    ok = ~outlier
+    bands = pd.cut(val["distance"], DIST_BINS, labels=DIST_LABELS)[ok]
+    actual = val["posted_rate"][ok]
+    fig, ax = plt.subplots(figsize=(6.5, 3.6))
+    x, width = np.arange(len(DIST_LABELS)), 0.38
+    for i, (name, p, colour) in enumerate(
+        [("Baseline", base, ORANGE), ("Final LightGBM", pred, BLUE)]
+    ):
+        mae = (actual - p[ok]).abs().groupby(bands, observed=True).mean()
+        bars = ax.bar(x + (i - 0.5) * width, mae, width * 0.92, color=colour, label=name)
+        ax.bar_label(bars, fmt="$%.0f", fontsize=8, color=TEXT, padding=2)
+    ax.set_xticks(x, [f"{b} mi" for b in DIST_LABELS])
+    ax.set_ylabel("Clean MAE ($)", color=TEXT)
+    ax.set_title("Error grows with haul length (Sep-Oct)", loc="left", fontsize=11, color=TEXT)
+    ax.legend(frameon=False, fontsize=8.5)
+    style_axis(ax)
     fig.tight_layout()
-    fig.savefig(FIGURES_DIR / "mae_by_week.png", dpi=150)
+    fig.savefig(FIGURES_DIR / "mae_by_distance_band.png", dpi=160)
     plt.close(fig)
-    print(f"  Saved {FIGURES_DIR / 'mae_by_week.png'}")
 
-    # ── Chart 3: Actual vs predicted scatter (sampled) ────────────────────────
-    df_s = val[clean].copy()
-    df_s["pred"] = preds[clean].values
-    df_s["seen"] = seen[clean].values
-    sample = df_s.sample(min(2000, len(df_s)), random_state=SEED)
-    s_seen, s_unseen = sample[sample["seen"]], sample[~sample["seen"]]
-    mx = max(sample["pred"].max(), sample["posted_rate"].max()) * 1.05
 
-    fig, ax = plt.subplots(figsize=(6, 6))
-    ax.scatter(s_seen["pred"],   s_seen["posted_rate"],
-               alpha=0.3, s=10, color="#2271B3", label=f"Seen ({len(s_seen):,})")
-    ax.scatter(s_unseen["pred"], s_unseen["posted_rate"],
-               alpha=0.5, s=15, color="#E06C2C", label=f"Unseen ({len(s_unseen):,})")
-    ax.plot([0, mx], [0, mx], "k--", linewidth=0.8, label="Perfect")
-    ax.set_xlim(0, mx); ax.set_ylim(0, mx)
-    ax.set_xlabel("Predicted rate ($)"); ax.set_ylabel("Actual rate ($)")
-    ax.set_title("Actual vs Predicted — Sep-Oct clean rows (sampled)")
-    ax.legend(fontsize=9)
-    ax.spines["top"].set_visible(False); ax.spines["right"].set_visible(False)
+def plot_weekly(val, pred, base, outlier) -> None:
+    ok = ~outlier
+    week = val["date"].dt.isocalendar().week[ok]
+    actual = val["posted_rate"][ok]
+    fig, ax = plt.subplots(figsize=(7, 3.6))
+    for name, p, colour in [("Baseline", base, ORANGE), ("Final LightGBM", pred, BLUE)]:
+        mae = (actual - p[ok]).abs().groupby(week).mean()
+        ax.plot(
+            mae.index, mae.values, color=colour, linewidth=2, marker="o", markersize=5, label=name
+        )
+    ax.set_xlabel("ISO week of 2025 (Sep-Oct)", color=TEXT)
+    ax.set_ylabel("Clean MAE ($)", color=TEXT)
+    ax.set_title("Weekly error on the Sep-Oct hold-out", loc="left", fontsize=11, color=TEXT)
+    ax.legend(frameon=False, fontsize=8.5)
+    ax.set_ylim(bottom=0)
+    style_axis(ax)
     fig.tight_layout()
-    fig.savefig(FIGURES_DIR / "actual_vs_predicted.png", dpi=150)
+    fig.savefig(FIGURES_DIR / "mae_by_week.png", dpi=160)
     plt.close(fig)
-    print(f"  Saved {FIGURES_DIR / 'actual_vs_predicted.png'}")
 
 
-# ── main ──────────────────────────────────────────────────────────────────────
+def save_table(table: pd.DataFrame, name: str, title: str) -> None:
+    print(f"\n{title}")
+    print(table.to_string())
+    table.to_csv(RESULTS_DIR / f"{name}.csv")
 
 
 def main() -> None:
-    print("Loading data...")
-    raw = apply_base_cleaning(load_train())
+    FIGURES_DIR.mkdir(parents=True, exist_ok=True)
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    raw = clean(load_train())
 
-    train_raw = raw[raw["date"] <= TRAIN_END].copy()
-    train     = drop_target_outliers(train_raw)
-    val       = raw[raw["date"] >= VAL_START].copy()
-
-    encodings  = compute_target_encodings(train)
-    lgbm_train = train[train["date"] <= LGBM_TRAIN_END]
-    lgbm_es    = train[train["date"] >= LGBM_EARLY_STOP_START]
-
-    print("\nTraining final LGBM no-qs model (Jan-Jul grad / Aug ES)...")
-    X_tr  = build_features(lgbm_train, encodings, with_quote_signal=False)
-    X_es  = build_features(lgbm_es,    encodings, with_quote_signal=False)
-    X_val = build_features(val,         encodings, with_quote_signal=False)
-
-    model = train_lgbm(X_tr, get_target(lgbm_train, "rpm"), X_es, get_target(lgbm_es, "rpm"))
-    preds = predict_rate(model, X_val, val["distance"], "rpm")
-
-    lane_rpm, equip_rpm = build_rpm_lookups(train)
-    baseline_preds, _   = predict_baseline(val, lane_rpm, equip_rpm)
-    outlier = flag_val_outliers(val["posted_rate"], baseline_preds)
-    seen = pd.Series(
-        [(ln, eq) in set(zip(train["lane"], train["equipment"]))
-         for ln, eq in zip(val["lane"], val["equipment"])],
-        index=val.index,
+    save_table(
+        quote_signal_regimes(raw, clean(load_validation())),
+        "quote_signal_regimes",
+        "corr(quote_signal, lane median RPM) by month",
     )
 
-    n_clean = int((~outlier).sum())
-    print(f"  Clean MAE: ${_mae(val.loc[~outlier, 'posted_rate'], preds[~outlier]):,.0f}"
-          f"  (n={n_clean:,} clean rows, {outlier.sum():,} outliers)")
+    grad, es, val = main_split_parts(raw)
+    train = pd.concat([grad, es])
+    pred = predict_lgbm(fit_lgbm(grad, es), val)
+    base, seen, outlier = baseline_reference(train, val)
 
-    # ── 1. Error analysis ─────────────────────────────────────────────────────
-    print("\n=== Error analysis (Sep-Oct, LGBM no-qs, clean rows) ===")
+    titles = {
+        "equipment": "Clean MAE by equipment",
+        "distance_band": "Clean MAE by distance band (miles)",
+        "seen_lane": "Clean MAE, lane seen vs unseen in training",
+        "worst_lanes": f"10 worst lanes (at least {WORST_LANE_MIN_LOADS} clean Sep-Oct loads)",
+        "week": "Clean MAE by ISO week",
+    }
+    for name, table in error_analysis(val, pred, outlier, seen, train).items():
+        save_table(table, f"errors_by_{name}", titles[name])
 
-    # By equipment
-    equip_tbl = group_mae_table(val["posted_rate"], preds, outlier, val["equipment"])
-    print("\n  By equipment:")
-    print(f"  {'Equipment':<15s}  {'n_clean':>7s}  {'MAE_clean':>9s}")
-    for _, r in equip_tbl.iterrows():
-        print(f"  {r['group']:<15s}  {r['n_clean']:>7,}  ${r['MAE_clean']:>7,.0f}")
+    plot_rolling_folds(pd.read_csv(ROLLING_FOLDS_FILE))
+    plot_distance_bands(val, pred, base, outlier)
+    plot_weekly(val, pred, base, outlier)
+    print(f"\nCharts saved to {FIGURES_DIR}")
 
-    # By distance band
-    dist_group = pd.cut(val["distance"], bins=DIST_BINS, labels=DIST_LABELS, right=True)
-    dist_tbl = group_mae_table(val["posted_rate"], preds, outlier, dist_group, sort=False)
-    print("\n  By distance band:")
-    print(f"  {'Band':<14s}  {'n_clean':>7s}  {'MAE_clean':>9s}")
-    for _, r in dist_tbl.iterrows():
-        print(f"  {r['group']:<14s}  {r['n_clean']:>7,}  ${r['MAE_clean']:>7,.0f}")
-
-    # Seen vs unseen
-    seen_tbl = group_mae_table(val["posted_rate"], preds, outlier,
-                               seen.map({True: "seen", False: "unseen"}))
-    print("\n  Seen vs unseen:")
-    print(f"  {'Subset':<8s}  {'n_clean':>7s}  {'MAE_clean':>9s}")
-    for _, r in seen_tbl.iterrows():
-        print(f"  {r['group']:<8s}  {r['n_clean']:>7,}  ${r['MAE_clean']:>7,.0f}")
-
-    # 10 worst lanes
-    wl = worst_lanes(val, preds, train, outlier, n=10)
-    print("\n  10 worst lanes (clean MAE):")
-    print(f"  {'Lane':<30s}  {'Equip':<8s}  {'n_val':>5s}  {'n_tr':>5s}  "
-          f"{'MAE':>7s}  Reason")
-    print("  " + "-" * 85)
-    for _, r in wl.iterrows():
-        lane_short = (r["lane"][:28] + "..") if len(r["lane"]) > 30 else r["lane"]
-        print(f"  {lane_short:<30s}  {r['equipment']:<8s}  {r['n_val']:>5,}  "
-              f"{r['n_train']:>5,}  ${r['MAE_clean']:>5,.0f}  {r['reason']}")
-
-    # By week
-    df_w = val[~outlier].copy()
-    df_w["pred"] = preds[~outlier].values
-    df_w["week"] = df_w["date"].dt.isocalendar().week.astype(int)
-    weekly = (
-        df_w.assign(abs_err=lambda d: (d["posted_rate"] - d["pred"]).abs())
-        .groupby("week").agg(n_clean=("posted_rate", "count"), MAE_clean=("abs_err", "mean"))
-        .reset_index()
+    save_table(
+        new_city_test(raw),
+        "new_city_test",
+        f"New-city test: {NEW_CITY_COUNT} cities hidden, clean MAE ($)",
     )
-    print("\n  By week:")
-    print(f"  {'Week':>4s}  {'n_clean':>7s}  {'MAE_clean':>9s}")
-    for _, r in weekly.iterrows():
-        print(f"  {int(r['week']):>4d}  {r['n_clean']:>7,}  ${r['MAE_clean']:>7,.0f}")
-
-    # ── 2. Charts ─────────────────────────────────────────────────────────────
-    print("\n--- Saving charts ---")
-    make_figures(val, preds, baseline_preds, outlier, seen)
-
-    # ── 3. New-city simulation ─────────────────────────────────────────────────
-    print(f"\n=== New-city simulation ({NEW_CITY_COUNT} cities removed, {len(NEW_CITY_SEEDS)} seeds) ===")
-    nc_df = new_city_simulation(raw)
-    print(f"\n  {'Seed':>4s}  {'n_new_clean':>11s}  {'LGBM (new)':>10s}  "
-          f"{'Base (new)':>10s}  {'LGBM (rest)':>11s}  {'Base (rest)':>11s}")
-    print("  " + "-" * 65)
-    for _, r in nc_df.iterrows():
-        print(f"  {int(r['seed']):>4d}  {r['n_new_clean']:>11,}  "
-              f"${r['lgbm_new']:>8,.0f}  ${r['base_new']:>8,.0f}  "
-              f"${r['lgbm_rest']:>9,.0f}  ${r['base_rest']:>9,.0f}")
-    avg = nc_df.mean(numeric_only=True)
-    print(f"  {'Avg':>4s}  {avg['n_new_clean']:>11.0f}  "
-          f"${avg['lgbm_new']:>8,.0f}  ${avg['base_new']:>8,.0f}  "
-          f"${avg['lgbm_rest']:>9,.0f}  ${avg['base_rest']:>9,.0f}")
-
-    # ── 4. Quantile models (P10/P90) ──────────────────────────────────────────
-    print(f"\n=== Quantile models (P{QUANTILE_LOW * 100:.0f} / P{QUANTILE_HIGH * 100:.0f}) ===")
-    print(f"  Training P{QUANTILE_LOW * 100:.0f}...")
-    model_p10 = train_quantile(X_tr, get_target(lgbm_train, "rpm"),
-                               X_es, get_target(lgbm_es, "rpm"), QUANTILE_LOW)
-    print(f"  Training P{QUANTILE_HIGH * 100:.0f}...")
-    model_p90 = train_quantile(X_tr, get_target(lgbm_train, "rpm"),
-                               X_es, get_target(lgbm_es, "rpm"), QUANTILE_HIGH)
-
-    p10 = predict_rate(model_p10, X_val, val["distance"], "rpm")
-    p90 = predict_rate(model_p90, X_val, val["distance"], "rpm")
-    # Clip so P10 <= P90 (guards against rare crossing at extremes)
-    p10_clipped = pd.Series(np.minimum(p10, p90), index=val.index)
-    p90_clipped = pd.Series(np.maximum(p10, p90), index=val.index)
-
-    actual = val["posted_rate"]
-    inside     = (actual >= p10_clipped) & (actual <= p90_clipped)
-    inside_cln = inside[~outlier]
-
-    coverage     = inside.mean()
-    coverage_cln = inside_cln.mean()
-    width_all = (p90_clipped - p10_clipped).mean()
-    width_cln = (p90_clipped[~outlier] - p10_clipped[~outlier]).mean()
-
-    print(f"\n  All rows:   coverage={coverage * 100:.1f}%  avg width=${width_all:,.0f}")
-    print(f"  Clean rows: coverage={coverage_cln * 100:.1f}%  avg width=${width_cln:,.0f}")
-    print(f"  (Target coverage ~{(QUANTILE_HIGH - QUANTILE_LOW) * 100:.0f}% for a well-calibrated model)")
+    save_table(price_ranges(raw), "price_ranges", "P10-P90 price ranges on Sep-Oct")
 
 
 if __name__ == "__main__":

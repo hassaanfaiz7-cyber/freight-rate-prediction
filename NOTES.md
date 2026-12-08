@@ -287,7 +287,9 @@ Root cause: freight rates at the lane level are **not proportional to market_ind
 
 ---
 
-## Step 5: Error analysis (src/analysis.py)
+## Step 5: Error analysis (src/analysis.py) - SUPERSEDED by "Step 5 revised" below
+
+The numbers in this section came from the unweighted model and are kept only as history.
 
 ### Leakage audit
 
@@ -391,3 +393,109 @@ Trained LightGBM quantile models (alpha=0.10 and 0.90) with the same feature set
 | Clean rows | 46.3%    | $179               |
 
 Coverage is 46%, well below the 80% target for a calibrated P10-P90 interval. The intervals are too narrow — the model is overconfident about its uncertainty. Likely causes: (1) the RPM target compresses tails before conversion back to dollars, (2) gradient-boosted trees with L2 objective underestimate tails, (3) early-stopping on MAE may bias the quantile calibration. For the submission the point estimate from the main model is used. If interval estimates were needed in production, recalibration with isotonic regression on a held-out set would widen the bands to target coverage.
+
+---
+
+## Step 5 revised (overnight run, 2026-12-08)
+
+### Code restructure
+- Rolling folds had been deleted from analysis.py in the last commit, but step 6 needs their best iterations. Brought them back in **train.py** (`run_rolling_folds`), which writes `reports/results/rolling_folds.csv`. predict.py reads that file.
+- One fit/predict path, used everywhere: `train.fit_lgbm()` / `train.predict_lgbm()`. The main split, folds, new-city test, quantiles and the final model all call it, so they can't drift apart.
+- `baseline.baseline_reference()` returns baseline prediction, seen mask and outlier mask for any train/eval pair. Every model is scored on the same flagged rows.
+- `data.main_split()` and `data.fold_split()` are the only places that split by date. `haversine_miles` now lives only in data.py (it was duplicated in features.py and explore.py).
+- explore.py read `data/train_test.csv`, which doesn't exist; it now uses the shared loaders.
+- Encodings for a fold or the main split are fit on gradient rows only, so the early-stopping month is out-of-sample for the encodings too. The baseline uses all training rows before the window. (Before, train.py and the folds did this inconsistently.)
+- market_index imputation changed from per-month median to **same-day median**: the index moves day to day, so other loads on the same date are a better guess. Affects <1% of rows.
+- PATH `python` (3.12) has every package; the 3.14 install has ruff but no matplotlib. Ruff settings live in pyproject.toml (line length 100, rules E/F/W/B/I).
+
+### Finding: the model under-predicted Sep-Oct by ~$70/load
+Diagnostic on the main split: LightGBM bias -$82 (Sep) and -$71 (Oct) on clean rows, while the baseline was only -$10 to -$14. Early stopping also halted at ~58 trees.
+
+Cause: the link between market_index and the price **level** drifted during 2025. Monthly numbers (clean training rows; "rel" = median of RPM / lane median RPM):
+
+| Month | Jan | Feb | Mar | Apr | May | Jun | Jul | Aug | Sep | Oct |
+|---|---|---|---|---|---|---|---|---|---|---|
+| mean market_index | 0.93 | 1.00 | 1.07 | 1.21 | 1.30 | 1.28 | 1.20 | 0.98 | 0.89 | 0.96 |
+| rel price | 0.96 | 0.97 | 1.00 | 1.00 | 1.01 | 1.03 | 1.01 | 1.00 | 1.00 | 1.00 |
+
+January had a soft index and prices 4% under their lane median. September had an even softer index, but prices sat right at the median. Within any single month, market_index still correlates positively with relative price (0.11 to 0.36). So the model learned "soft index = January prices" and applies that to later soft months. Weekly check: the worst weeks (38-39, market_index 0.87-0.89, the lowest of the hold-out) have the largest under-prediction (-$85, -$111).
+
+This matters for Nov-Dec, where market_index averages 0.92-0.94.
+
+### Decision: recency weighting (half-life 90 days)
+Tested on the 4 rolling folds (scratch experiment, clean MAE): current $72 avg; recency-weighted $69; a "market_index minus trailing 28-day mean" feature $71 but very unstable (Aug $89 vs $70, Sep $60 vs $93); both together $76. Recency weighting was the only change that was equal or better on every fold, including Aug. The half-life was picked once (about a quarter) and not tuned.
+
+Why it makes sense: like a broker trusting last month's quotes more than January's. The final model is fit through October, so Aug-Oct (the soft-index months with normal prices) get the most weight, and those are closest to Nov-Dec.
+
+Rejected: the market-deviation feature (unstable across folds), and "LGBM log-rate target" (worse everywhere).
+
+### Results with the restructured code (python -m src.train)
+
+Main split, train Jan-Aug, validate Sep-Oct (9,523 rows, 167 outliers, 577 on unseen lanes):
+
+| Model | MAE all | RMSE all | MAPE all | MAE clean | RMSE clean | MAPE clean | seen (clean) | unseen (clean) | bias (clean) |
+|---|---|---|---|---|---|---|---|---|---|
+| Baseline | $154 | $695 | 6.8% | $89 | $138 | 3.7% | $82 | $184 | -$12 |
+| LGBM + quote_signal | $117 | $678 | 5.1% | $53 | $82 | 2.2% | $52 | $69 | -$40 |
+| LGBM unweighted | $150 | $674 | 6.7% | $88 | $118 | 4.0% | $87 | $100 | -$74 |
+| LGBM log-rate target | $160 | $656 | 6.7% | $101 | $140 | 4.1% | $102 | $97 | -$94 |
+| **LGBM final** | **$146** | **$674** | **6.5%** | **$84** | **$114** | **3.8%** | **$83** | **$94** | **-$70** |
+
+Rolling folds, clean MAE:
+
+| Model | Jul | Aug | Sep | Oct | Avg |
+|---|---|---|---|---|---|
+| Baseline | $107 | $94 | $90 | $83 | $93 |
+| LGBM + quote_signal | $43 | **$115** | $48 | $54 | $65 |
+| LGBM unweighted | $56 | $70 | $92 | $68 | $72 |
+| **LGBM final** | $56 | **$67** | $89 | $61 | $68 |
+
+Rolling folds, MAE all rows: Baseline $165 avg, LGBM final $134, unweighted $138, +qs $131 (Aug: +qs $181, worse than the baseline's $169).
+
+Final model best iterations per fold: Jul 615, Aug 275, Sep 68, Oct 58, **average 254**. That's the tree count for the final model.
+
+How to read the main split: the final model only beats the baseline by $5 clean on Sep-Oct, because Sep has the softest index (see the bias finding). On the folds it wins by $25 on average. The Oct fold ($61) vs the main split's October weeks (~$80) shows how much one extra month of recent data helps, which is why the final model is retrained through October.
+
+Top feature importance (gain, main split): lane_rpm_enc 54%, straight_line_dist 16%, distance 14%, log_distance 4.5%, market_index 3.0%, equipment 2.7%, weight 2.3%.
+
+### 5a. Error analysis (final model, Sep-Oct, clean rows; python -m src.analysis)
+- **Equipment**: Dry Van $72 (n=5,267), Flatbed $97 (1,738), Reefer $102 (2,351). WHY: Reefer and Flatbed are pricier per mile and have fewer loads per lane, so their lane averages are noisier. Dry Van is the high-volume commodity segment.
+- **Distance**: <300 mi $29, 300-700 $51, 700-1500 $77, 1500+ $141. WHY: dollar error scales with the size of the bill. In % terms the bands are similar. The baseline is slightly better below 700 mi ($27/$44); LightGBM wins on long hauls ($141 vs $165), where lanes are sparse and distance/location features help.
+- **Seen vs unseen lane**: $83 (8,788) vs $94 (568). WHY: unseen lanes lose the lane encoding, but distance, coordinates and city encodings still carry most of the signal. The baseline's gap is $82 vs $184.
+- **10 worst lanes** (at least 5 clean Sep-Oct loads, so one bad load can't top the list): all long-haul (1,339-2,990 mi), mostly Dry Van into or out of Phoenix/Bakersfield/LA, with only 6-17 training loads. Worst: Montgomery->Phoenix $231 (7 val loads, 8 train loads). WHY: long distance multiplies any per-mile error, and few training loads make the lane encoding noisy. Full table in reports/results/errors_by_worst_lanes.csv. (I changed the rule from the earlier version: with no minimum, the list was all single-load lanes, which is noise, not a pattern.)
+- **By week**: $60 (wk 36), $73, $96, **$116 (wk 39)**, $89, then flat $79-84 for weeks 41-44. WHY: weeks 38-39 had the softest market_index of the period (0.87-0.89), where the model's level drift bites hardest (bias -$85 / -$111).
+- Charts: reports/figures/rolling_folds.png, mae_by_distance_band.png, mae_by_week.png. The old actual_vs_predicted.png was removed: it added little beyond the tables.
+
+### 5b. New-city test (8 cities hidden from Jan-Aug training, 3 seeds, clean MAE on Sep-Oct)
+
+| Seed | new-city loads | LGBM new | Baseline new | LGBM rest | Baseline rest |
+|---|---|---|---|---|---|
+| 42 | 2,479 | $87 | $183 | $85 | $89 |
+| 123 | 2,399 | $92 | $181 | $85 | $90 |
+| 456 | 2,400 | $85 | $171 | $82 | $89 |
+| **mean** | 2,426 | **$88** | **$178** | **$84** | **$89** |
+
+The model loses only ~$4 on new-city loads; the baseline's equipment fallback doubles its error. So the ~12% of Nov-Dec loads touching a new city should cost about $88 clean MAE vs ~$84 elsewhere. The seed now uses numpy's default_rng; city counts differ from the earlier run.
+
+### 5c. P10-P90 price ranges (quantile LightGBM, alpha 0.1 / 0.9, same features and weights)
+Sep-Oct coverage 55.5% (all rows) / 56.5% (clean), target ~80%. Average width $214 / $210. Misses are lopsided: 43% of actuals sit above P90 and only 1.3% below P10. So the range isn't just too narrow, it's shifted down by the same level drift as the point model. Not used in the submission. Fix for production: recalibrate on the most recent month (e.g. shift/widen so that last month's coverage hits 80%) before quoting ranges.
+
+### 5d. Leakage audit (final model)
+
+| Feature | Known at quote time? | How it is computed without validation data |
+|---|---|---|
+| distance, log_distance | Yes, on the tender | Direct from the row |
+| weight | Yes, declared by shipper | abs() of the row value; missing -> median of the same file |
+| pickup/delivery lat, lon | Yes, city is known | From the row; December rows look them up from training data by city |
+| straight_line_dist, dist_ratio, dist_anomaly | Yes | Haversine from the row's coordinates |
+| equipment_code | Yes | Fixed category order |
+| day_of_week | Yes, pickup date | From the row's date |
+| market_index | Yes, a daily market number on every row | From the row; missing -> same-day median. December uses each date's mean from validation.csv (an input, not a price) |
+| lane_rpm_enc, pickup_rpm_enc, delivery_rpm_enc | Yes, history only | `compute_target_encodings()` on the training rows of each split only (Jan-Jul for the main split, Jan-Oct for the final model). Validation rows only do lookups; unknown lane -> equipment mean, unknown city -> global mean |
+| (sample weights) | n/a | From training dates only |
+| quote_signal | Known, but **excluded** | Non-stationary: its link to price flips by month and is ~0 in Aug/Nov/Dec |
+
+No feature uses a price from the evaluation period. Outlier rows are flagged in evaluation using training medians only.
+
+### Other decisions
+- reportlab install failed twice (PyPI read timeout, slow connection). The report PDFs will be built with matplotlib's PdfPages instead (no extra dependency).

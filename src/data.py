@@ -1,12 +1,8 @@
 """Load and clean the freight data.
 
-All other modules import from here so cleaning logic stays in one place.
-Cleaning steps (in order):
-  1. Fix negative weights (sign errors, not impossible loads)
-  2. Add lane column (pickup->delivery string key)
-  3. Impute missing weight and market_index
-  4. Flag distance anomalies (road/straight-line ratio > threshold)
-  5. Optionally drop target outliers (training only)
+Single source of truth for cleaning and splitting; every script imports from here.
+Cleaning order: fix negative weights, add lane key, impute missing values,
+flag distance anomalies. Target outliers are dropped from training rows only.
 """
 
 import numpy as np
@@ -17,33 +13,40 @@ from src.config import (
     DIST_RATIO_THRESHOLD,
     OUTLIER_HIGH,
     OUTLIER_LOW,
+    TRAIN_END,
     TRAIN_FILE,
+    VAL_START,
     VALID_FILE,
 )
 
 EARTH_RADIUS_MI = 3958.8
+LATLON_COLS = ["pickup_lat", "pickup_lon", "delivery_lat", "delivery_lon"]
 
 
 def load_train() -> pd.DataFrame:
-    """Load train-test.csv with dates parsed."""
     return pd.read_csv(TRAIN_FILE, parse_dates=["date"])
 
 
 def load_validation() -> pd.DataFrame:
-    """Load validation.csv with dates parsed."""
     return pd.read_csv(VALID_FILE, parse_dates=["date"])
 
 
 def load_december() -> pd.DataFrame:
-    """Load december-chart-inputs.csv with dates parsed."""
     return pd.read_csv(DECEMBER_FILE, parse_dates=["date"])
 
 
-def fix_negative_weights(df: pd.DataFrame) -> pd.DataFrame:
-    """Replace negative weights with their absolute value.
+def haversine_miles(df: pd.DataFrame) -> pd.Series:
+    """Straight-line distance between pickup and delivery coordinates."""
+    la1, lo1, la2, lo2 = [np.radians(df[c]) for c in LATLON_COLS]
+    a = np.sin((la2 - la1) / 2) ** 2 + np.cos(la1) * np.cos(la2) * np.sin((lo2 - lo1) / 2) ** 2
+    return 2 * EARTH_RADIUS_MI * np.arcsin(np.sqrt(a))
 
-    Negative values look like sign errors at data entry: the RPM on those rows
-    matches normal rows, so the load happened but the weight sign was flipped.
+
+def fix_negative_weights(df: pd.DataFrame) -> pd.DataFrame:
+    """Take abs() of weight.
+
+    Negative weights look like sign errors: the rate per mile on those rows
+    matches normal rows, so the load happened and only the sign is wrong.
     """
     df = df.copy()
     df["weight"] = df["weight"].abs()
@@ -51,92 +54,72 @@ def fix_negative_weights(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def add_lane(df: pd.DataFrame) -> pd.DataFrame:
-    """Add a 'lane' column = 'Pickup->Delivery' for grouping and lookups."""
     df = df.copy()
     df["lane"] = df["pickup"] + "->" + df["delivery"]
     return df
 
 
 def impute_missing(df: pd.DataFrame) -> pd.DataFrame:
-    """Fill missing weight and market_index with their medians.
+    """Fill missing weight (global median) and market_index (same-day median).
 
-    Weight: global median (~27k lb). Missing at random, low rate (~0.6%).
-    market_index: per-month median first so the seasonal shape is preserved,
-    then global median as a fallback for edge months.
+    market_index moves day to day with the market, so the median of other loads
+    on the same date is a much better guess than a yearly average.
     """
     df = df.copy()
-
-    if df["weight"].isna().any():
-        df["weight"] = df["weight"].fillna(df["weight"].median())
-
-    if "market_index" in df.columns and df["market_index"].isna().any():
-        monthly_med = df.groupby(df["date"].dt.month)["market_index"].transform("median")
-        global_med = df["market_index"].median()
-        df["market_index"] = df["market_index"].fillna(monthly_med).fillna(global_med)
-
+    df["weight"] = df["weight"].fillna(df["weight"].median())
+    daily = df.groupby("date")["market_index"].transform("median")
+    df["market_index"] = df["market_index"].fillna(daily).fillna(df["market_index"].median())
     return df
 
 
 def flag_distance_anomalies(df: pd.DataFrame) -> pd.DataFrame:
-    """Add a boolean 'dist_anomaly' flag for road/straight-line ratio > threshold.
+    """Flag rows whose road distance is far longer than the straight line.
 
-    We flag but don't drop: tree models handle outlier inputs without help, and
-    dropping would remove real lanes. The flag lets a model learn a correction.
-    Rows without lat/lon (december inputs) get flag=False.
+    Flagged rather than dropped: most are short, real lanes with winding roads.
     """
     df = df.copy()
-    lat_cols = ["pickup_lat", "pickup_lon", "delivery_lat", "delivery_lon"]
-
-    if not all(c in df.columns for c in lat_cols):
-        df["dist_anomaly"] = False
-        return df
-
-    la1, lo1, la2, lo2 = [np.radians(df[c]) for c in lat_cols]
-    a = (
-        np.sin((la2 - la1) / 2) ** 2
-        + np.cos(la1) * np.cos(la2) * np.sin((lo2 - lo1) / 2) ** 2
-    )
-    straight = 2 * EARTH_RADIUS_MI * np.arcsin(np.sqrt(a))
-    df["dist_anomaly"] = (df["distance"] / straight) > DIST_RATIO_THRESHOLD
+    df["dist_anomaly"] = df["distance"] / haversine_miles(df) > DIST_RATIO_THRESHOLD
     return df
 
 
-def drop_target_outliers(df: pd.DataFrame) -> pd.DataFrame:
-    """Remove rows where rate is more than 2× or less than 0.5× the lane+equipment median.
-
-    Call this on the TRAINING split only. Keeping these rows in validation
-    scoring means the reported error reflects real-world noise, not clean data.
-    Lane medians are computed within df, so only pass the training portion.
-    """
-    lane_med = df.groupby(["lane", "equipment"])["posted_rate"].transform("median")
-    ratio = df["posted_rate"] / lane_med
-    mask = (ratio >= OUTLIER_LOW) & (ratio <= OUTLIER_HIGH)
-    n_dropped = int((~mask).sum())
-    print(f"  drop_target_outliers: removed {n_dropped} rows ({n_dropped / len(df) * 100:.1f}%)")
-    return df[mask].copy()
-
-
-def apply_base_cleaning(df: pd.DataFrame) -> pd.DataFrame:
-    """Apply all cleaning steps that are safe across any split.
-
-    Does NOT drop outliers—call drop_target_outliers() separately on the
-    training portion so validation rows are scored with their outliers intact.
-    """
+def clean(df: pd.DataFrame) -> pd.DataFrame:
+    """Apply every cleaning step that is safe for any split (no row removal)."""
     df = fix_negative_weights(df)
     df = add_lane(df)
     df = impute_missing(df)
-    df = flag_distance_anomalies(df)
-    return df
+    return flag_distance_anomalies(df)
 
 
-def clean_train(df: pd.DataFrame, drop_outliers: bool = True) -> pd.DataFrame:
-    """Full cleaning pipeline for the Jan-Oct training file."""
-    df = apply_base_cleaning(df)
-    if drop_outliers:
-        df = drop_target_outliers(df)
-    return df
+def drop_target_outliers(df: pd.DataFrame) -> pd.DataFrame:
+    """Drop rows priced above 2x or below 0.5x their lane+equipment median.
+
+    Call on training rows only; medians come from the rows passed in.
+    """
+    lane_median = df.groupby(["lane", "equipment"])["posted_rate"].transform("median")
+    ratio = df["posted_rate"] / lane_median
+    keep = ratio.between(OUTLIER_LOW, OUTLIER_HIGH)
+    print(f"Dropped {int((~keep).sum())} target outliers from {len(df):,} training rows")
+    return df[keep].copy()
 
 
-def clean_validation(df: pd.DataFrame) -> pd.DataFrame:
-    """Clean validation.csv—same transforms as train, without outlier dropping."""
-    return apply_base_cleaning(df)
+def main_split(raw: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Return (Jan-Aug training rows without outliers, Sep-Oct rows with outliers).
+
+    Splitting before dropping outliers keeps the Sep-Oct error honest.
+    """
+    train = drop_target_outliers(raw[raw["date"] <= TRAIN_END])
+    val = raw[raw["date"] >= VAL_START].copy()
+    return train, val
+
+
+def fold_split(raw: pd.DataFrame, grad_end, es_start, eval_start, eval_end):
+    """Return (gradient rows, early-stop rows, eval rows) for one rolling fold.
+
+    Outliers are dropped from everything before the eval month; the eval month
+    keeps them.
+    """
+    before = drop_target_outliers(raw[raw["date"] < eval_start])
+    grad = before[before["date"] <= grad_end]
+    es = before[before["date"] >= es_start]
+    evaluation = raw[raw["date"].between(eval_start, eval_end)].copy()
+    return grad, es, evaluation
