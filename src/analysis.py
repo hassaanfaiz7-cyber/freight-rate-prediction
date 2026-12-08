@@ -1,13 +1,7 @@
 """Error analysis, quote_signal regime check, new-city test and price ranges.
 
-Error breakdowns, the new-city test and price ranges use the final model on
-the main split (train Jan-Aug, validate Sep-Oct); the quote_signal and price
-level tables use all Jan-Oct rows. Tables go to reports/results/, charts to
-reports/figures/.
-Run src.train first: the fold chart reads its output.
-
-Usage (from project root):
-    python -m src.analysis
+Input: cleaned loads and the tree count from src.train. Output: tables and charts in reports/.
+Every model is evaluated only on months after the data it was trained on.
 """
 
 import matplotlib

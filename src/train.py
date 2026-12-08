@@ -1,12 +1,7 @@
-"""LightGBM training and model selection.
+"""LightGBM training, tree-count selection and model comparison.
 
-1. Picks a fixed tree count on the four rolling monthly folds.
-2. Scores the baseline and a few LightGBM variants on the main split (train
-   Jan-Aug, validate Sep-Oct) and on the rolling folds with that tree count.
-Tables go to reports/results/; predict.py reads the chosen tree count.
-
-Usage (from project root):
-    python -m src.train
+Input: cleaned Jan-Oct loads. Output: tree_count, main_split and rolling_folds tables.
+Every fold trains only on earlier months, with a fixed tree count and no early stopping.
 """
 
 import lightgbm as lgb
@@ -77,6 +72,8 @@ def fit_lgbm(
     params: dict | None = None,
 ) -> dict:
     """Fit target encodings and exactly `trees` LightGBM trees on train rows."""
+    # Encodings are fit on this model's training rows only; evaluation rows just
+    # look them up, so no price from the evaluated period leaks into the features.
     encodings = compute_target_encodings(train)
     train_set = lgb.Dataset(
         build_features(train, encodings, with_qs),
@@ -202,6 +199,9 @@ def run_main_split(raw: pd.DataFrame, trees: int) -> pd.DataFrame:
 
 def run_rolling_folds(raw: pd.DataFrame, trees: int) -> pd.DataFrame:
     rows = []
+    # Each fold trains only on months before the one it is scored on, the same
+    # way the final model predicts Nov-Dec from Jan-Oct. A random split would
+    # let the model see the future.
     for label, eval_start, eval_end in FOLDS:
         train, evaluation = fold_split(raw, eval_start, eval_end)
         for row in score_split(train, evaluation, eval_start, FOLD_VARIANTS, trees):

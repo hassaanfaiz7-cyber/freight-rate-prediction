@@ -1,9 +1,6 @@
-"""Step 1 exploration: prints the facts that drove the later decisions.
+"""Step 1 exploration: print the data facts that drove later decisions.
 
-Works on the raw files (before cleaning) and changes nothing.
-
-Usage (from project root):
-    python -m src.explore
+Input: raw CSVs in data/. Output: a printed summary only; nothing is changed or saved.
 """
 
 from src.data import haversine_miles, load_train, load_validation

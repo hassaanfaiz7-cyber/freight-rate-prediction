@@ -1,12 +1,7 @@
 """Feature engineering for the freight rate model.
 
-Two rules keep this leakage-free:
-  1. compute_target_encodings() only ever receives training rows.
-  2. build_features() only looks encodings up; it never fits anything.
-
-month and day-of-year are deliberately absent: Nov-Dec never appear in
-training, so a tree has nothing to learn for those values. market_index is
-observed every day and carries the time signal instead.
+Input: cleaned loads from data.py. Output: model-ready feature table.
+Lane and city price encodings are computed from training rows only, to prevent leakage.
 """
 
 import numpy as np
@@ -18,6 +13,9 @@ from src.data import haversine_miles
 # Fixed order so the integer codes never change between runs
 EQUIPMENT_ORDER = ["Dry Van", "Flatbed", "Reefer"]
 
+# quote_signal is deliberately not here: its link to price changes by month
+# (copies the price, mirrors it, or is pure noise as in Aug, Nov and Dec), so
+# rules learned on it do not carry over to Nov-Dec.
 FEATURE_COLS = [
     "distance",
     "log_distance",

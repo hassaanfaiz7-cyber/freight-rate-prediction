@@ -1,8 +1,7 @@
-"""Load and clean the freight data.
+"""Load and clean the freight data; the single place for cleaning and date splits.
 
-Single source of truth for cleaning and splitting; every script imports from here.
-Cleaning order: fix negative weights, add lane key, impute missing values,
-flag distance anomalies. Target outliers are dropped from training rows only.
+Input: raw CSVs in data/. Output: cleaned loads and train/evaluation splits.
+Price outliers are dropped from training rows only and kept in evaluation, so errors stay honest.
 """
 
 import numpy as np
@@ -135,6 +134,8 @@ def main_split(raw: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
 
     Splitting before dropping outliers keeps the Sep-Oct error honest.
     """
+    # Outliers are dropped from training only. Evaluation keeps them, because
+    # bad prices still arrive in production and hiding them would flatter the score.
     train = drop_target_outliers(raw[raw["date"] <= TRAIN_END])
     val = raw[raw["date"] >= VAL_START].copy()
     return train, val

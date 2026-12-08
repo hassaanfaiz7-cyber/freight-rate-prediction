@@ -1,11 +1,7 @@
-"""Baseline: median rate-per-mile of the lane+equipment, times distance.
+"""Baseline model (lane median rate per mile x distance) and the shared metrics.
 
-Unseen lanes fall back to the equipment median. It uses the strongest signal
-in the data (rate vs distance, correlation 0.91) with no ML, so it is the
-floor every later model must beat. Also holds the shared metric helpers.
-
-Usage (from project root):
-    python -m src.baseline
+Input: cleaned training and evaluation loads. Output: baseline predictions and MAE/RMSE/MAPE.
+Every model is scored on the same outlier-flagged rows, judged against training rows only.
 """
 
 import numpy as np

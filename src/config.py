@@ -1,4 +1,8 @@
-"""Project-wide constants: paths, seed, split dates, thresholds."""
+"""Project-wide constants: paths, seed, split dates and thresholds.
+
+Input: none. Output: constants imported by every other module.
+Split dates, outlier thresholds and the seed live only here, so every script agrees.
+"""
 
 from pathlib import Path
 

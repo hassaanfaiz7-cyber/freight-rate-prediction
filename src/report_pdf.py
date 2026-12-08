@@ -1,13 +1,7 @@
-"""Render the Markdown reports in reports/ to PDF with matplotlib.
+"""Render reports/report.md and reports/loom_prep.md to PDF.
 
-Supports the small Markdown subset the reports use: #/##/### headings,
-paragraphs with **bold**, "- " bullets, pipe tables, images written as
-![width](path) with width a fraction of the text width, and
-<!-- pagebreak -->. matplotlib is already a dependency, so this avoids
-adding a PDF library.
-
-Usage (from project root):
-    python -m src.report_pdf
+Input: Markdown files in reports/. Output: matching PDFs next to them.
+Uses matplotlib, already a dependency, instead of adding a PDF library.
 """
 
 import re

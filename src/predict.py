@@ -1,13 +1,7 @@
 """Fit the final model on all Jan-Oct data and write both deliverable files.
 
-- validation_predictions.csv: template order and columns, predicted_rate filled.
-- data/december_chart_inputs.csv: predicted_rate filled in place, other columns untouched.
-
-The tree count is the one src.train chose on the rolling folds, so nothing
-from Nov-Dec is used to pick anything. Run src.train first.
-
-Usage (from project root):
-    python -m src.predict
+Input: data/ CSVs and the tree count from src.train. Output: both filled prediction files.
+Nothing from Nov-Dec is used to choose anything; the template's row and column order is kept.
 """
 
 import matplotlib
